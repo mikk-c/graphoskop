@@ -98,18 +98,23 @@ giving a directed acyclic graph.
 Combining networks
 ------------------
 
-Set operations on the edges of two networks with the same node ids: two edges are the same if they
-join the same two nodes. Attributes come from the first network, completed by the second.
+Set operations on the edges of two networks with the same node ids, in any order and with any
+nodes missing from either: two edges are the same if they join the same two nodes. Attributes come
+from the first network, completed by the second, except in the sum, which adds up the numeric
+attributes of the edges in both.
 
 .. code-block:: python
 
    both = gsk.network_union(week1, week2)            # edges of either
+   total = gsk.network_sum(week1, week2)             # edges of either, weights of both added up
    gone = gsk.network_difference(week1, week2)       # edges of week1 not in week2
    kept = gsk.network_intersection(week1, week2)     # edges of week1 also in week2
 
 .. autofunction:: graphoskop.network_difference
 
 .. autofunction:: graphoskop.network_intersection
+
+.. autofunction:: graphoskop.network_sum
 
 .. autofunction:: graphoskop.network_union
 

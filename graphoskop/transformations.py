@@ -17,8 +17,8 @@ the same node ids.
 and :func:`~graphoskop.clique_expansion` goes back: the network of the nodes sharing a hyperedge or
 a facet (see :doc:`higher_order`).
 
-:func:`network_union`, :func:`network_difference` and :func:`network_intersection` combine the
-edges of two networks with the same node ids. :func:`quotient_network` collapses sets of nodes into
+:func:`network_union`, :func:`network_sum`, :func:`network_difference` and
+:func:`network_intersection` combine the edges of two networks with the same node ids. :func:`quotient_network` collapses sets of nodes into
 single nodes, and :func:`network_condensation` the strongly connected components of a directed
 network. :func:`line_graph` turns the edges of a network (or the hyperedges of a hypergraph, the
 facets of a simplicial complex) into the nodes of a new one, adjacent when they share nodes.
@@ -39,9 +39,10 @@ from .network_statistics import _strong_labels, connected_components_nodes
 from .signed import SIGN
 
 
-def _merge(edges, src, tgt, combine, sign, disagree):
+def _merge(edges, src, tgt, combine, sign, disagree, directed = False):
    """
-   Merge the edges of a table that join the same two nodes, in either direction.
+   Merge the edges of a table that join the same two nodes, in either direction (in the same
+   direction with ``directed``).
 
    :param edges: Edge table: endpoint columns, then attributes (qualitative ones keep their
       distinct values, see :func:`~graphoskop.network._distinct`).
@@ -51,14 +52,17 @@ def _merge(edges, src, tgt, combine, sign, disagree):
    :param combine: ``"sum"``, ``"mean"`` or ``"max"``.
    :param sign: Name of the sign attribute, handled separately if in the table.
    :param disagree: Sign of an edge whose merged edges have both signs: 1, -1 or 0.
+   :param directed: Merge only the edges with the same source and the same target.
    :return: Merged table, one row per pair of nodes in order of first appearance, endpoints
-      ordered as in their first edge (up to the swap that puts the same node first in all rows).
+      ordered as in their first edge (up to the swap that puts the same node first in all rows,
+      without ``directed``).
    """
    m = len(edges)
    ids = pd.concat([edges[src], edges[tgt].set_axis(src, axis = 1)], ignore_index = True)
    codes = ids.groupby(src, sort = False, dropna = False).ngroup().to_numpy()
    a, b = codes[:m], codes[m:]
-   swap = a > b
+   swap = np.zeros(m, dtype = bool) if directed else a > b
+   pair = [a, b] if directed else [np.minimum(a, b), np.maximum(a, b)]
    edges = edges.copy()
    for cs, ct in zip(src, tgt):
       if cs != ct:
@@ -66,7 +70,7 @@ def _merge(edges, src, tgt, combine, sign, disagree):
          edges[cs], edges[ct] = np.where(swap, vt, vs), np.where(swap, vs, vt)
    keys = list(dict.fromkeys(src + tgt))
    attrs = [c for c in edges.columns if c not in keys]
-   g = edges.groupby([np.minimum(a, b), np.maximum(a, b)], sort = False)
+   g = edges.groupby(pair, sort = False)
    qual = [a for a in attrs if a not in edges[attrs].select_dtypes(["number", "bool"]).columns]
    num = [a for a in attrs if a not in qual]
    out = g[num].sum(min_count = 1) if combine == "sum" else g[num].agg(combine)
@@ -74,7 +78,7 @@ def _merge(edges, src, tgt, combine, sign, disagree):
       out[q] = g[q].agg(_distinct)
    if sign in attrs:
       x = edges[sign].to_numpy()
-      both = pd.DataFrame({"p": x > 0, "n": x < 0}).groupby([np.minimum(a, b), np.maximum(a, b)], sort = False).max()
+      both = pd.DataFrame({"p": x > 0, "n": x < 0}).groupby(pair, sort = False).max()
       p, n = both["p"].to_numpy(), both["n"].to_numpy()
       out[sign] = np.where(p & n, disagree, np.where(p, 1, np.where(n, -1, out[sign].to_numpy())))
    ends = g[keys].first()
@@ -1152,8 +1156,8 @@ def network_union(net, other):
    ``net``, as they are (parallel edges included), and the edges of ``other`` joining two nodes
    that ``net`` does not join. Each edge keeps the attributes of its network; attributes of the
    other network are NaN, except ``"weight"``, which is 1 for the edges of a network without it,
-   as in :func:`add_edges`. To add up the weights of the edges in both, use :func:`add_edges` with
-   the edge table of ``other``, then :func:`remove_parallel_edges`.
+   as in :func:`add_edges`. To add up the attributes of the edges in both, use
+   :func:`network_sum`.
 
    Nodes keep their attributes in ``net``; the values they do not have there come from ``other``,
    and nodes only in ``other`` keep theirs. In multilayer networks, layers only in ``other`` are
@@ -1185,6 +1189,68 @@ def network_union(net, other):
    seen = np.concatenate(k1)
    E = pd.concat([E1, E2[~np.isin(k2[0], seen)]], ignore_index = True)
    I = None if I1 is None else pd.concat([I1, I2[~np.isin(k2[1], seen)]], ignore_index = True)
+   return _reload(net, E, I, _merge_nodes(net, N1, other, False))
+
+
+@_higher_order()
+def network_sum(net, other, sign = SIGN, disagree = "zero"):
+   """
+   Sum of two networks: the nodes and the edges of either, with the numeric attributes of the
+   edges in both added up.
+
+   The two networks are assumed to use the same node ids for the same nodes, in any order and with
+   any nodes missing from either. Two edges are the same if they join the same two nodes (in
+   either direction, in undirected networks; in multilayer networks, the same two copies
+   ``(entity, layer)``). The sum has one edge per pair of nodes joined in either network: an edge
+   in one network only keeps its attributes, and the numeric attributes of an edge in both are the
+   sums of its values in the two. Weighted adjacency matrices, and so Laplacians, add up as well.
+   Parallel edges are summed too, as in :func:`remove_parallel_edges`, so the sum has no parallel
+   edges. A value missing in a network (NaN, or an attribute the network does not have) counts as
+   absent, not as 0: an attribute only one network has keeps its values. ``"weight"`` is the
+   exception, as in :func:`network_union`: the edges of a network without it weigh 1. Each
+   qualitative attribute keeps the distinct values of the summed edges (one value, or a tuple of
+   them), and the sign attribute (see :doc:`signed`) is combined as in
+   :func:`remove_parallel_edges`. In multilayer networks, interlayer edges, couplings included,
+   are summed the same way. A summed edge keeps the position and orientation of its first edge,
+   in ``net`` if it has one.
+
+   Nodes keep their attributes in ``net``; the values they do not have there come from ``other``,
+   and nodes only in ``other`` keep theirs. In multilayer networks, layers only in ``other`` are
+   appended to the layer order. Components are recomputed; node table format, node types and
+   device are those of ``net``.
+
+   :param net: A :class:`~graphoskop.Network`.
+   :param other: A :class:`~graphoskop.Network`, directed if ``net`` is, multilayer if ``net`` is,
+      and bipartite if ``net`` is.
+   :param sign: Name of the sign edge attribute (ignored if the networks have no such attribute).
+   :param disagree: Sign of an edge whose summed edges have both signs: ``"positive"``,
+      ``"negative"`` or ``"zero"``.
+   :return: The sum, a new :class:`~graphoskop.Network`.
+   :raises ValueError: If the networks differ in directedness, if one is multilayer or bipartite
+      and the other is not, or if ``disagree`` is not valid.
+
+   Example:
+
+   .. code-block:: python
+
+      import graphoskop as gsk
+
+      week1 = gsk.load_network("calls_week1.tsv")   # edge attributes weight, minutes
+      week2 = gsk.load_network("calls_week2.tsv")
+      both_weeks = gsk.network_sum(week1, week2)    # calls and minutes of the two weeks
+   """
+   if disagree not in ("positive", "negative", "zero"):
+      raise ValueError(f"unknown disagree: {disagree}")
+   d = {"positive": 1, "negative": -1, "zero": 0}[disagree]
+   _check_pair(net, other)
+   E1, I1, N1 = _tables(net)
+   E2, I2, _ = _tables(other)
+   for A, B in ((E1, E2), (I1, I2), (E2, E1), (I2, I1)):   # weights default to 1, as in add_edges
+      if A is not None and "weight" in B.columns and "weight" not in A.columns:
+         A["weight"] = 1.
+   lay = [] if net.layer_labels is None else [LAYER]
+   E = _merge(pd.concat([E1, E2], ignore_index = True), ["source"] + lay, ["target"] + lay, "sum", sign, d, net.directed)
+   I = None if I1 is None else _merge(pd.concat([I1, I2], ignore_index = True), ["source", "source_layer"], ["target", "target_layer"], "sum", sign, d, net.directed)
    return _reload(net, E, I, _merge_nodes(net, N1, other, False))
 
 

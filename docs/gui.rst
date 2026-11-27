@@ -534,8 +534,9 @@ The nodes keep their positions, and the drawing its colors and sizes (:func:`gsk
 * **Complement…** (:func:`~graphoskop.complement`): the pairs of nodes not joined become the
   edges, and the edges go (``self_loops``: every node also gets a self loop; ``max_edges``, by
   default 100 million, refuses larger complements: the complement of a sparse network is dense);
-* **Union with another tab…**, **Intersection with another tab…** and **Difference with another
-  tab…** (:func:`~graphoskop.network_union`, :func:`~graphoskop.network_intersection`,
+* **Union with another tab…**, **Sum with another tab…**, **Intersection with another tab…** and
+  **Difference with another tab…** (:func:`~graphoskop.network_union`,
+  :func:`~graphoskop.network_sum`, :func:`~graphoskop.network_intersection`,
   :func:`~graphoskop.network_difference`): a dialog asks for the other network, one of the other
   open tabs. So that the code runs on its own, the code of the other tab becomes a function
   (:func:`gsk_worker.other_code`; the interface uses the network the tab already has instead of

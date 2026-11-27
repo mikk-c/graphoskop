@@ -135,6 +135,7 @@ const TRANSFORMS := [
    ["Complement…", "complement", true],
    ["", "", false],
    ["Union with another tab…", "network_union", false],
+   ["Sum with another tab…", "network_sum", false],
    ["Intersection with another tab…", "network_intersection", false],
    ["Difference with another tab…", "network_difference", false],
    ["", "", false],
@@ -1816,7 +1817,7 @@ func _transform(item: Array, other := {}) -> void:
    var tab := _current()
    if tab.is_empty():
       return
-   if item[1] in ["network_union", "network_intersection", "network_difference"] and other.is_empty():
+   if item[1] in ["network_union", "network_sum", "network_intersection", "network_difference"] and other.is_empty():
       _choose_other(tab, item)
       return
    var run := func(arguments: Dictionary, done: Callable) -> void:
@@ -1875,7 +1876,7 @@ func _community_tree(tab: Dictionary, arguments: Dictionary, done := Callable())
       _open_derived(tab, "%s (tree of the hierarchy)" % tab.name, id, r, payload))
 
 
-## The other network of a union, intersection or difference ([param item] of [constant TRANSFORMS]
+## The other network of a union, sum, intersection or difference ([param item] of [constant TRANSFORMS]
 ## on [param tab]): a dialog with a menu of the other tabs.
 func _choose_other(tab: Dictionary, item: Array) -> void:
    var others := _tabs.filter(func(t): return t != tab)

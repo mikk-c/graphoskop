@@ -4610,7 +4610,7 @@ def _extract(request):
 
 #: Functions of Edit › Transform combining the network with the network of another tab
 #: (:func:`other_code`).
-SET_OPERATIONS = {"network_union", "network_intersection", "network_difference"}
+SET_OPERATIONS = {"network_union", "network_sum", "network_intersection", "network_difference"}
 
 
 def other_code(other, name):
@@ -4642,7 +4642,7 @@ BACKBONE_OPTIONS = ["keep_isolates", "reconnect_components", "reconnect_isolates
 
 #: Functions of Edit › Transform: transformations of the network of the library, whose result opens
 #: in a new tab (:func:`_extract`), e.g. ``net = gsk.to_undirected(net)``.
-TRANSFORMATIONS = ["flip_edge_direction", "largest_component", "remove_isolates", "remove_parallel_edges", "remove_self_loops", "to_strongly_connected", "to_undirected", "network_condensation", "quotient_network", "line_graph", "complement", "network_union", "network_intersection", "network_difference", "clique_expansion", "clique_promotion", "hypergraph_walk_network", "layer_network", "aggregate_network"]
+TRANSFORMATIONS = ["flip_edge_direction", "largest_component", "remove_isolates", "remove_parallel_edges", "remove_self_loops", "to_strongly_connected", "to_undirected", "network_condensation", "quotient_network", "line_graph", "complement", "network_union", "network_sum", "network_intersection", "network_difference", "clique_expansion", "clique_promotion", "hypergraph_walk_network", "layer_network", "aggregate_network"]
 OPTIONS[("signed_clustering", "kind")] = ["\"watts_strogatz\"", "\"onnela\"", "\"zhang\""]
 CHOICES.update({("signed_clustering", "weight"): ("edges", False), ("signed_clustering", "sign"): ("edges", False)})
 HINTS[("signed_clustering", "weight")] = "signs only"

@@ -20,6 +20,15 @@ variable per category of a qualitative attribute, the first category being the b
 ``nodematch`` (homophily) and ``nodemix`` (mixing between categories); dyadic covariates, such as
 the weights of another network, through ``edgecov``. See :func:`ergm` for the list of terms.
 
+Count ERGMs (Krivitsky, 2012) model a count edge attribute instead, such as the number of
+interactions of every pair of nodes: :math:`P_\\theta(y) = h(y) e^{\\theta^T g(y)} / \\kappa(\\theta)`, with
+:math:`y` the counts of all the dyads and :math:`h` a reference measure (Poisson, geometric or
+binomial), as in R's ``ergm.count``:
+
+.. code-block:: python
+
+   fit = gsk.ergm(net, "sum + nonzero + nodematch('city') + CMP", response = "calls", reference = "Poisson")
+
 Markov chain Monte Carlo on networks is sequential (every step depends on the network left by the
 previous one), so it does not benefit from a GPU: change statistics and the sampler are compiled
 with Numba and run on the CPU, a few chains in parallel threads, on the dense adjacency matrix.
@@ -50,31 +59,50 @@ from .network import _memberships
 
 class _Data:
    """
-   A network as a dense 0/1 adjacency matrix, with its node attributes and dyadic covariates.
+   A network as a dense 0/1 adjacency matrix, with its node attributes and dyadic covariates; for
+   count ERGMs, also the dense matrix of the counts.
 
    :param net: Network, neither multilayer nor bipartite.
    :param covariates: Dictionary of dyadic covariates for ``edgecov``, or ``None``.
-   :raises ValueError: If ``net`` is multilayer or bipartite.
+   :param response: Edge attribute of the counts (count ERGMs), or ``None``.
+   :raises ValueError: If ``net`` is multilayer or bipartite, or the counts are not non-negative
+      integers.
+   :raises KeyError: If there is no edge attribute ``response``.
    """
 
-   def __init__(self, net, covariates):
+   def __init__(self, net, covariates, response = None):
       if net.layer_labels is not None or net.bipartite_labels is not None:
          raise ValueError("ERGMs of multilayer or bipartite networks are not supported")
       self.net, self.covariates = net, covariates or {}
       self.directed = net.directed
       self.ids = np.concatenate(net.node_ids)
       self.n = n = len(self.ids)
-      S, T = [], []
+      S, T, W = [], [], []
+      if response is not None and response not in net.edge_attributes:
+         raise KeyError(f"no numeric edge attribute {response!r} for the counts")
       for c in range(len(net.components)):
-         ei = net._input_edges(c)[0].cpu().numpy()
-         S.append(ei[0] + int(net.node_offsets[c]))
-         T.append(ei[1] + int(net.node_offsets[c]))
+         ei, ea = net._input_edges(c)
+         S.append(ei[0].cpu().numpy() + int(net.node_offsets[c]))
+         T.append(ei[1].cpu().numpy() + int(net.node_offsets[c]))
+         if response is not None:
+            W.append(ea[:, net.edge_attributes.index(response)].double().cpu().numpy())
       S, T = np.concatenate(S), np.concatenate(T)
-      keep = S != T   # self loops are not part of the model; parallel edges count once
-      self.A = np.zeros((n, n), dtype = np.uint8)
-      self.A[S[keep], T[keep]] = 1
-      if not self.directed:
-         self.A |= self.A.T
+      keep = S != T   # self loops are not part of the model; parallel edges count once (counts: are summed)
+      self.response, self.Y = response, None
+      if response is not None:
+         w = np.concatenate(W)[keep]
+         if not (np.isfinite(w).all() and (w >= 0).all() and (w == np.round(w)).all()):
+            raise ValueError(f"the counts {response!r} must be non-negative integers")
+         self.Y = np.zeros((n, n), dtype = np.int64)
+         np.add.at(self.Y, (S[keep], T[keep]), w.astype(np.int64))
+         if not self.directed:
+            self.Y = self.Y + self.Y.T
+         self.A = (self.Y > 0).astype(np.uint8)
+      else:
+         self.A = np.zeros((n, n), dtype = np.uint8)
+         self.A[S[keep], T[keep]] = 1
+         if not self.directed:
+            self.A |= self.A.T
       self.dyads = n * (n - 1) // (1 if self.directed else 2)
 
    def attribute(self, name):
@@ -152,10 +180,13 @@ class _Data:
 # Terms: specifications for the compiled change statistics
 # ------------------------------------------------------------------------------------------------
 
-# kinds of terms, as understood by _delta
+# kinds of terms, as understood by _delta; the last ones are terms of count ERGMs only (_vdelta)
 (EDGES, NODECOV, NODEFACTOR, NODEMATCH, NODEMIX, ABSDIFF, EDGECOV, MUTUAL, ASYMMETRIC, TRIANGLE,
  TTRIPLE, CTRIPLE, KSTAR, ISTAR, OSTAR, DEGREE, IDEGREE, ODEGREE, CONCURRENT, ISOLATES, GWDEGREE,
- ESP, DSP, GWESP, GWDSP) = range(25)
+ ESP, DSP, GWESP, GWDSP, VSUM, INTERVAL, CMP, VMUTUAL) = range(29)
+# forms of terms in count ERGMs: binary statistic of the nonzero dyads, sum over dyads of the count
+# times the binary change statistic, or a statistic of the counts themselves (count terms)
+NONZERO, SUM, COUNT = range(3)
 
 
 class _Spec:
@@ -165,8 +196,8 @@ class _Spec:
    graph.
    """
 
-   def __init__(self, kind, names, ints = (), floats = (), vec = None, cat = None, mat = None, empty = None, independent = False, sp = False):
-      self.kind, self.names = kind, names
+   def __init__(self, kind, names, ints = (), floats = (), vec = None, cat = None, mat = None, empty = None, independent = False, sp = False, form = NONZERO):
+      self.kind, self.names, self.form = kind, names, form
       self.ints, self.floats = np.asarray(ints, dtype = np.int64), np.asarray(floats, dtype = np.float64)
       self.vec, self.cat, self.mat = vec, cat, mat
       self.empty = np.zeros(len(names)) if empty is None else np.asarray(empty, dtype = np.float64)
@@ -366,6 +397,52 @@ def _dsp(d, dd, type = None):
    return _Spec(DSP, [f"dsp{v}" for v in ds], ds, empty = [d.dyads if v == 0 else 0 for v in ds], sp = True)
 
 
+def _sum(d, pow = 1):
+   if pow <= 0:
+      raise ValueError("sum: pow must be positive")
+   return _Spec(VSUM, ["sum" if pow == 1 else f"sum{_num(float(pow))}"], floats = [pow], independent = True, form = COUNT)
+
+
+def _nonzero(d):
+   return _Spec(EDGES, ["nonzero"], independent = True)
+
+
+def _interval(d, name, lo, hi):
+   """Number of dyads with a count in ``[lo, hi]``."""
+   return _Spec(INTERVAL, [name], floats = [lo, hi], empty = [d.dyads * (lo <= 0 <= hi)], independent = True, form = COUNT)
+
+
+def _cmp(d):
+   return _Spec(CMP, ["CMP"], independent = True, form = COUNT)
+
+
+def _vmutual(d, form = "min"):
+   _directed_only(d, "mutual")
+   forms = ["min", "nabsdiff", "geometric"]
+   if form not in forms:
+      raise ValueError(f"mutual: form must be one of {forms}, got {form!r}")
+   return _Spec(VMUTUAL, [f"mutual.{form}"], [forms.index(form)], form = COUNT)
+
+
+#: Terms of count ERGMs only (and ``mutual``, whose count version differs from the binary one).
+_COUNT_TERMS = {
+   "sum": _sum, "nonzero": _nonzero, "CMP": _cmp, "mutual": _vmutual,
+   "atleast": lambda d, threshold = 0: _interval(d, f"atleast.{_num(threshold)}", threshold, math.inf),
+   "atmost": lambda d, threshold = 0: _interval(d, f"atmost.{_num(threshold)}", -math.inf, threshold),
+   "greaterthan": lambda d, threshold = 0: _interval(d, f"greaterthan.{_num(threshold)}", math.floor(threshold) + 1, math.inf),
+   "smallerthan": lambda d, threshold = 0: _interval(d, f"smallerthan.{_num(threshold)}", -math.inf, math.ceil(threshold) - 1),
+   "equalto": lambda d, value = 0, tolerance = 0: _interval(d, f"equalto.{_num(value)}.pm.{_num(tolerance)}", value - tolerance, value + tolerance),
+}
+#: Dyad independent terms with a ``form`` in count ERGMs: ``"sum"`` (default) or ``"nonzero"``.
+_FORM_TERMS = {"nodecov", "nodemain", "nodeicov", "nodeocov", "nodefactor", "nodeifactor", "nodeofactor", "nodematch", "nodemix", "absdiff", "edgecov"}
+
+
+def _formed(name, form):
+   """Statistic name with its form, as R writes it: ``nodematch.sum.city``."""
+   head, _, rest = name.partition(".")
+   return f"{head}.{form}.{rest}" if rest else f"{head}.{form}"
+
+
 _TERMS = {
    "edges": _edges, "nodecov": _nodecov, "nodemain": _nodecov, "nodefactor": _nodefactor,
    "nodematch": _nodematch, "nodemix": _nodemix, "absdiff": _absdiff, "edgecov": _edgecov,
@@ -453,17 +530,36 @@ class _Model:
 
    def __init__(self, d, formula):
       self.d, specs = d, []
+      self.valued = valued = d.Y is not None
       for name, args, kwargs in _parse(formula):
-         if name not in _TERMS:
-            raise ValueError(f"unknown ERGM term {name!r}; available: {', '.join(sorted(_TERMS))}")
          try:
-            specs.append(_TERMS[name](d, *args, **kwargs))
+            if valued and name in _COUNT_TERMS:
+               specs.append(_COUNT_TERMS[name](d, *args, **kwargs))
+               continue
+            if name not in _TERMS:
+               if name in _COUNT_TERMS:
+                  raise ValueError(f"{name} is a term of count ERGMs: give the edge attribute of the counts, response = ...")
+               raise ValueError(f"unknown ERGM term {name!r}; available: {', '.join(sorted(set(_TERMS) | (set(_COUNT_TERMS) if valued else set())))}")
+            form = kwargs.pop("form", None)
+            if form is not None and not (valued and name in _FORM_TERMS):
+               raise ValueError(f"{name}: form is for {', '.join(sorted(_FORM_TERMS))} in count ERGMs")
+            spec = _TERMS[name](d, *args, **kwargs)
          except TypeError as e:
             raise ValueError(f"{name}: {e}") from None
+         if valued and name in _FORM_TERMS:   # binary statistic times the count, or of the nonzero dyads
+            form = "sum" if form is None else form
+            if form not in ("sum", "nonzero"):
+               raise ValueError(f"{name}: form must be 'sum' or 'nonzero', got {form!r}")
+            spec.form, spec.names = (SUM if form == "sum" else NONZERO), [_formed(x, form) for x in spec.names]
+            if spec.form == SUM:
+               spec.empty = np.zeros(len(spec.names))
+         specs.append(spec)
+      self.form = np.array([s.form for s in specs], dtype = np.int64)
       self.names = [x for s in specs for x in s.names]
       if len(set(self.names)) < len(self.names):
          raise ValueError(f"repeated statistics: {self.names}")
       self.independent = all(s.independent for s in specs)
+      self.col_independent = np.array([s.independent for s in specs for _ in s.names], dtype = bool)
       self.sp = any(s.sp for s in specs)
       self.empty = np.concatenate([s.empty for s in specs])
       cum = lambda sizes: np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
@@ -498,6 +594,17 @@ class _Model:
       i, j = np.nonzero(np.triu(A, 1) if not self.d.directed else A)
       return _statistics(*self.packed, self.d.directed, self.sp, self.d.n, self.empty, i.astype(np.int64), j.astype(np.int64))
 
+   def vstat(self, Y):
+      """
+      Statistics of a count ERGM: their values on the empty network plus the change statistics of
+      setting the counts one by one.
+
+      :param Y: ``n`` by ``n`` matrix of counts (symmetric if undirected).
+      :return: float64 array.
+      """
+      i, j = np.nonzero(np.triu(Y, 1) if not self.d.directed else Y)
+      return _vstatistics(*self.packed, self.form, self.d.directed, self.sp, self.d.n, self.empty, i.astype(np.int64), j.astype(np.int64), Y[i, j].astype(np.int64))
+
 
 # ------------------------------------------------------------------------------------------------
 # Compiled kernels
@@ -524,6 +631,8 @@ def _delta(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, directed, A, SP, dout,
    a = A[i, j]
    for t in range(K.shape[0]):
       kind, o = K[t], off[t]
+      if kind >= VSUM:   # terms of count ERGMs, see _vdelta
+         continue
       q = off[t + 1] - o
       I, F = ip[ipo[t]:ipo[t + 1]], fp[fpo[t]:fpo[t + 1]]
       if kind == EDGES:
@@ -684,6 +793,82 @@ def _apply(A, SP, dout, din, i, j, directed, sp):
 
 
 @njit(cache = True, nogil = True)
+def _vdelta(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, form, directed, Y, A, SP, dout, din, i, j, a, b, out):
+   """
+   Change statistics of a count ERGM when the count of the dyad ``i -> j`` (``i < j`` if
+   undirected) goes from ``a`` to ``b``, written to ``out``. ``Y`` is the current matrix of
+   counts, ``A`` its nonzero dyads, with their two-paths and degrees (see :func:`_delta`).
+   """
+   nz = (1. if b > 0 else 0.) - (1. if a > 0 else 0.)
+   binary = nz != 0.
+   for t in range(K.shape[0]):
+      binary = binary or form[t] == SUM
+   if binary:   # binary change statistics of the dyad, for the nonzero and sum forms
+      _delta(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, directed, A, SP, dout, din, i, j, out)
+   for t in range(K.shape[0]):
+      kind, o, f = K[t], off[t], form[t]
+      q = off[t + 1] - o
+      F = fp[fpo[t]:fpo[t + 1]]
+      if f == NONZERO:
+         for s in range(q):
+            out[o + s] = out[o + s] * nz if binary else 0.
+      elif f == SUM:
+         for s in range(q):
+            out[o + s] *= b - a
+      elif kind == VSUM:
+         out[o] = float(b) ** F[0] - float(a) ** F[0]
+      elif kind == INTERVAL:
+         out[o] = (1. if F[0] <= b and b <= F[1] else 0.) - (1. if F[0] <= a and a <= F[1] else 0.)
+      elif kind == CMP:
+         out[o] = math.lgamma(b + 1.) - math.lgamma(a + 1.)
+      else:   # VMUTUAL
+         y = Y[j, i]
+         c = ip[ipo[t]]
+         if c == 0:
+            out[o] = min(b, y) - min(a, y)
+         elif c == 1:
+            out[o] = abs(a - y) - abs(b - y)
+         else:
+            out[o] = (math.sqrt(b) - math.sqrt(a)) * math.sqrt(y)
+
+
+@njit(cache = True, nogil = True)
+def _vapply(Y, A, SP, dout, din, i, j, b, directed, sp):
+   """Set the count of the dyad ``i -> j`` (both directions if undirected) to ``b``, keeping the nonzero dyads."""
+   if (Y[i, j] > 0) != (b > 0):
+      _apply(A, SP, dout, din, i, j, directed, sp)
+   Y[i, j] = b
+   if not directed:
+      Y[j, i] = b
+
+
+@njit(cache = True, nogil = True)
+def _log_reference(y, ref, trials):
+   """Log of the reference measure of a count: Poisson :math:`1 / y!`, geometric 1, binomial :math:`\\binom{m}{y}`."""
+   if ref == 0:
+      return -math.lgamma(y + 1.)
+   if ref == 1:
+      return 0.
+   return math.lgamma(trials + 1.) - math.lgamma(y + 1.) - math.lgamma(trials - y + 1.)
+
+
+@njit(cache = True, nogil = True)
+def _vstatistics(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, form, directed, sp, n, empty, I, J, W):
+   """Statistics of the counts ``W`` of the dyads ``(I, J)``, adding them one by one to the empty network."""
+   Y = np.zeros((n, n), dtype = np.int64)
+   A = np.zeros((n, n), dtype = np.uint8)
+   SP = np.zeros((n, n) if sp else (1, 1), dtype = np.int32)
+   dout, din = np.zeros(n, dtype = np.int64), np.zeros(n, dtype = np.int64)
+   stats = empty.copy()
+   d = np.zeros(stats.shape[0])
+   for e in range(I.shape[0]):
+      _vdelta(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, form, directed, Y, A, SP, dout, din, I[e], J[e], 0, W[e], d)
+      stats += d
+      _vapply(Y, A, SP, dout, din, I[e], J[e], W[e], directed, sp)
+   return stats
+
+
+@njit(cache = True, nogil = True)
 def _statistics(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, directed, sp, n, empty, I, J):
    """Statistics of the graph with ties ``(I, J)``, adding them one by one to the empty graph."""
    A = np.zeros((n, n), dtype = np.uint8)
@@ -773,6 +958,70 @@ def _sample(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, directed, sp, A, SP, 
             recorded += 1
 
 
+@njit(cache = True, parallel = True)
+def _vsample(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, form, directed, sp, Y, A, SP, dout, din, edges, pos, count, stats, rng, theta, ref, trials, cap, top, burnin, interval, size, out):
+   """
+   Metropolis-Hastings chains of a count ERGM, one per thread (see :func:`_sample`). A step picks a
+   dyad, a nonzero one with probability 1/2 (as the tie / no tie proposal), and proposes a count
+   :math:`b = a \\pm k`, :math:`k` uniform in :math:`1 .. w(a)`, :math:`w(a) = \\lfloor \\sqrt a
+   \\rfloor + 1`; counts below 0, above ``trials`` (binomial reference) or above ``cap`` are
+   rejected. The largest count reached by every chain is kept in ``top``.
+   """
+   B, n = A.shape[0], A.shape[1]
+   D = n * (n - 1) if directed else n * (n - 1) // 2
+   p = theta.shape[0]
+   for c in prange(B):
+      d = np.zeros(p)
+      st = rng[c:c + 1]
+      recorded = 0
+      for step in range(burnin + interval * size):
+         E = count[c]
+         if E > 0 and _random(st) < 0.5:   # a nonzero dyad
+            e = min(int(_random(st) * E), E - 1)
+            i, j = edges[c, e, 0], edges[c, e, 1]
+         else:   # a random dyad
+            i = min(int(_random(st) * n), n - 1)
+            j = min(int(_random(st) * (n - 1)), n - 2)
+            if j >= i:
+               j += 1
+            if not directed and i > j:
+               i, j = j, i
+         a = Y[c, i, j]
+         w = int(math.sqrt(a)) + 1
+         k = min(int(_random(st) * 2 * w), 2 * w - 1)
+         b = a + (k - w if k < w else k - w + 1)
+         ok = b >= 0 and b <= cap and (ref != 2 or b <= trials)
+         w2 = int(math.sqrt(b)) + 1 if ok else 1
+         if ok and abs(b - a) <= w2:   # the reverse move is possible
+            _vdelta(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, form, directed, Y[c], A[c], SP[c], dout[c], din[c], i, j, a, b, d)
+            lr = _log_reference(b, ref, trials) - _log_reference(a, ref, trials) + math.log(w / w2)
+            for s in range(p):
+               lr += d[s] * theta[s]
+            E2 = E + (b > 0) - (a > 0)
+            fwd = (0.5 / E if a > 0 else 0.) + (0.5 if E > 0 else 1.) / D
+            rev = (0.5 / E2 if b > 0 else 0.) + (0.5 if E2 > 0 else 1.) / D
+            lr += math.log(rev / fwd)
+            if math.log(_random(st) + 1e-300) < lr:
+               for s in range(p):
+                  stats[c, s] += d[s]
+               if a == 0:   # lists of nonzero dyads: new ones at the end, removed ones replaced by the last
+                  edges[c, E, 0], edges[c, E, 1] = i, j
+                  pos[c, i, j] = E
+                  count[c] = E + 1
+               elif b == 0:
+                  at = pos[c, i, j]
+                  li, lj = edges[c, E - 1, 0], edges[c, E - 1, 1]
+                  edges[c, at, 0], edges[c, at, 1] = li, lj
+                  pos[c, li, lj] = at
+                  pos[c, i, j] = -1
+                  count[c] = E - 1
+               _vapply(Y[c], A[c], SP[c], dout[c], din[c], i, j, b, directed, sp)
+               top[c] = max(top[c], b)
+         if step + 1 > burnin and (step + 1 - burnin) % interval == 0:
+            out[c, recorded] = stats[c]
+            recorded += 1
+
+
 # ------------------------------------------------------------------------------------------------
 # Estimation
 # ------------------------------------------------------------------------------------------------
@@ -825,17 +1074,171 @@ def _logistic(X, y, w, ridge = 0., iterations = 100):
    return theta, np.linalg.pinv(H, hermitian = True), ll, H
 
 
+#: Largest count the samplers of count ERGMs propose (a model reaching it is not normalizable).
+_COUNT_CAP = 10 ** 6
+
+
+def _reference(text):
+   """
+   Reference measure of a count ERGM, written as in R: ``"Poisson"``, ``"Geometric"`` or
+   ``"Binomial(m)"`` (case ignored, ``~`` optional).
+
+   :return: ``(code, trials)``: 0 Poisson, 1 geometric, 2 binomial with ``trials`` trials.
+   :raises ValueError: For other references.
+   """
+   t = text.replace("~", "").replace(" ", "").lower()
+   if t in ("poisson", "geometric"):
+      return (0 if t == "poisson" else 1), 0
+   m = re.fullmatch(r"binomial\((\d+)\)", t)
+   if not m or int(m.group(1)) < 1:
+      raise ValueError(f"reference must be 'Poisson', 'Geometric' or 'Binomial(m)', got {text!r}")
+   return 2, int(m.group(1))
+
+
+def _column_values(model, v, y):
+   """
+   Functions of the count :math:`v` of a dyad behind each statistic of a count ERGM (see
+   :class:`_CountRows`): :math:`1(v > 0)` (nonzero form), :math:`v` (sum form), or the change of a
+   count term from count 0 to :math:`v`, the reverse count being ``y`` (``mutual``).
+
+   :param model: :class:`_Model`.
+   :param v: Counts, int64 array.
+   :param y: Count of the reverse dyad.
+   :return: ``len(v)`` by statistics float64 array.
+   """
+   K, off, ip, ipo, fp, fpo = model.packed[:6]
+   v = v.astype(np.float64)
+   F = np.zeros((len(v), off[-1]))
+   for t in range(len(K)):
+      o, q, f, kind, P = off[t], off[t + 1] - off[t], model.form[t], K[t], fp[fpo[t]:fpo[t + 1]]
+      if f == NONZERO:
+         col = (v > 0).astype(np.float64)
+      elif f == SUM:
+         col = v
+      elif kind == VSUM:
+         col = v ** P[0]
+      elif kind == INTERVAL:
+         col = ((P[0] <= v) & (v <= P[1])).astype(np.float64) - float(P[0] <= 0 <= P[1])
+      elif kind == CMP:
+         col = np.array([math.lgamma(x + 1) for x in v])
+      else:   # mutual: min, nabsdiff, geometric
+         col = [np.minimum(v, y), y - np.abs(v - y), np.sqrt(v * y)][ip[ipo[t]]]
+      F[:, o:o + q] = np.asarray(col)[:, None]
+   return F
+
+
+class _CountRows:
+   """
+   The dyads of a count ERGM for its likelihood (dyad independent models) or pseudo-likelihood:
+   given the rest of the network, the count :math:`y_{ij}` of a dyad has the distribution
+   :math:`P(y_{ij} = v) \\propto h(v) e^{\\theta^T \\Delta_{ij}(v)}`, :math:`\\Delta_{ij}(v)` the change in
+   the statistics when the count goes from 0 to :math:`v` and :math:`h` the reference measure.
+   Every statistic is :math:`\\Delta_{ijk}(v) = x_{ijk} f_k(v)`, with :math:`x_{ijk}` the binary change
+   statistic of the dyad (1 for count terms) and :math:`f_k` a function of :math:`v` (see
+   :func:`_column_values`), so dyads are grouped by distinct rows :math:`x_{ij}` (and reverse count,
+   for ``mutual``), and the counts summed over :math:`v = 0 .. V`: :math:`V` is the number of trials
+   of the binomial reference, otherwise large enough that the distributions have no mass left
+   beyond it (doubled as needed).
+
+   :param model: :class:`_Model` of a count ERGM.
+   :param d: :class:`_Data`.
+   :param reference: ``(code, trials)``, see :func:`_reference`.
+   """
+
+   def __init__(self, model, d, reference):
+      self.model, (self.ref, self.trials) = model, reference
+      I, J = _dyad_list(d)
+      SP, dout, din = model.state(d.A)
+      X = _change_matrix(*model.packed, d.directed, d.A, SP, dout, din, I, J, len(model.names))
+      count = np.repeat(model.form == COUNT, np.diff(model.packed[1]))
+      X[:, count] = 1.
+      mutual = (model.packed[0] == VMUTUAL).any()
+      yji = d.Y[J, I] if mutual else np.zeros(len(I), dtype = np.int64)
+      u, inv = np.unique(np.column_stack([X, yji]), axis = 0, return_inverse = True)
+      self.X, self.yji = u[:, :-1], u[:, -1].astype(np.int64)
+      pairs, self.weight = np.unique(np.column_stack([inv.ravel(), d.Y[I, J]]), axis = 0, return_counts = True)
+      self.row, self.value = pairs[:, 0], pairs[:, 1]
+      top = int(self.value.max()) if len(self.value) else 0
+      self.V = self.trials if self.ref == 2 else max(2 * top, top + 20)
+      self.groups = [np.nonzero(self.yji == y)[0] for y in np.unique(self.yji)]
+
+   def evaluate(self, theta, cols):
+      """
+      Log-likelihood, gradient and information matrix at ``theta`` (coefficients of the
+      statistics ``cols``, the others 0), and the largest probability of the count :math:`V`.
+      """
+      v = np.arange(self.V + 1)
+      logh = np.array([_log_reference(x, self.ref, self.trials) for x in v])
+      N = np.zeros((len(self.X), self.V + 1))
+      np.add.at(N, (self.row, self.value), self.weight)
+      n = N.sum(1)
+      p = len(cols)
+      ll, grad, H, tail = 0., np.zeros(p), np.zeros((p, p)), 0.
+      for rows in self.groups:
+         F = _column_values(self.model, v, self.yji[rows[0]])[:, cols]
+         X, Ng, ng = self.X[rows][:, cols], N[rows], n[rows]
+         eta = (X * theta) @ F.T + logh
+         top = eta.max(1, keepdims = True)
+         lz = (top + np.log(np.exp(eta - top).sum(1, keepdims = True)))[:, 0]
+         P = np.exp(eta - lz[:, None])
+         ll += float((Ng * eta).sum() - (ng * lz).sum())
+         mean = X * (P @ F)
+         grad += (X * (Ng @ F)).sum(0) - (ng[:, None] * mean).sum(0)
+         for k in range(self.V + 1):
+            Z = X * F[k]
+            H += Z.T @ (Z * (ng * P[:, k])[:, None])
+         H -= mean.T @ (mean * ng[:, None])
+         tail = max(tail, float(P[:, -1].max()))
+      return ll, grad, H, tail
+
+   def fit(self, theta = None, ridge = 0., cols = None):
+      """
+      Maximum (pseudo-)likelihood estimate by Newton's method with backtracking, with an optional
+      ridge penalty :math:`\\lambda \\|\\theta\\|^2 / 2`, over the statistics ``cols`` (all by
+      default; the others stay 0).
+
+      :return: ``(coefficients, covariance, log-likelihood, information)``, over all statistics.
+      """
+      p = len(self.model.names)
+      cols = np.arange(p) if cols is None else np.asarray(cols)
+      t = np.zeros(len(cols)) if theta is None else np.asarray(theta, dtype = np.float64)[cols]
+      penalized = lambda x: self.evaluate(x, cols)[0] - ridge * (x @ x) / 2
+      while True:
+         for _ in range(200):
+            ll, g, H, tail = self.evaluate(t, cols)
+            step = np.linalg.lstsq(H + ridge * np.eye(len(cols)), g - ridge * t, rcond = None)[0]
+            a, base = 1., ll - ridge * (t @ t) / 2
+            while penalized(t + a * step) < base - 1e-12 and a > 1e-10:
+               a /= 2
+            t = t + a * step
+            if np.abs(a * step).max() < 1e-10:
+               break
+         ll, g, H, tail = self.evaluate(t, cols)
+         if self.ref == 2 or tail < 1e-12:
+            break
+         if self.V >= 2 ** 15:
+            warnings.warn("the fitted counts do not vanish for large values: the model may not be normalizable (e.g. CMP coefficient at least 1, or a non-negative sum coefficient with the geometric reference)")
+            break
+         self.V *= 2
+      theta, cov, info = np.zeros(p), np.zeros((p, p)), np.zeros((p, p))
+      theta[cols], info[np.ix_(cols, cols)] = t, H
+      cov[np.ix_(cols, cols)] = np.linalg.pinv(H, hermitian = True)
+      return theta, cov, ll, info
+
+
 class _Chains:
    """
    Parallel Markov chains on networks, each with its adjacency matrix, two-path counts, degrees,
-   list of ties and current statistics, all started at the observed network.
+   list of ties and current statistics, all started at the observed network; for count ERGMs, also
+   its matrix of counts (ties are then the nonzero dyads).
 
    :param model: :class:`_Model`.
    :param count: Number of chains.
    :param seed: Seed of the random numbers, or ``None``.
+   :param reference: Reference measure of count ERGMs: ``(code, trials)``, see :func:`_reference`.
    """
 
-   def __init__(self, model, count, seed):
+   def __init__(self, model, count, seed, reference = (0, 0)):
       d = model.d
       self.model, self.d, self.B = model, d, count
       n = d.n
@@ -850,7 +1253,9 @@ class _Chains:
       self.pos = np.full((count, n, n), -1, dtype = np.int64)
       self.pos[:, i, j] = np.arange(m)
       self.count = np.full(count, m, dtype = np.int64)
-      self.stats = np.repeat(model.stat(d.A)[None], count, 0)
+      self.stats = np.repeat((model.vstat(d.Y) if model.valued else model.stat(d.A))[None], count, 0)
+      if model.valued:
+         self.Y, self.top, self.reference = np.repeat(d.Y[None], count, 0), np.zeros(count, dtype = np.int64), reference
       rs = np.random.default_rng(seed)
       self.rng = rs.integers(1, 2 ** 63, size = count, dtype = np.uint64)
 
@@ -862,8 +1267,13 @@ class _Chains:
       :return: Samples (chain by chain) by statistics, and the chain of every sample.
       """
       out = np.zeros((self.B, size, len(theta)))
-      _sample(*self.model.packed, self.d.directed, self.model.sp, self.A, self.SP, self.dout, self.din, self.edges, self.pos,
-              self.count, self.stats, self.rng, np.asarray(theta, dtype = np.float64), burnin, interval, size, out)
+      theta = np.asarray(theta, dtype = np.float64)
+      if self.model.valued:
+         _vsample(*self.model.packed, self.model.form, self.d.directed, self.model.sp, self.Y, self.A, self.SP, self.dout, self.din, self.edges, self.pos,
+                  self.count, self.stats, self.rng, theta, *self.reference, _COUNT_CAP, self.top, burnin, interval, size, out)
+      else:
+         _sample(*self.model.packed, self.d.directed, self.model.sp, self.A, self.SP, self.dout, self.din, self.edges, self.pos,
+                 self.count, self.stats, self.rng, theta, burnin, interval, size, out)
       return out.reshape(-1, len(theta)), np.repeat(np.arange(self.B), size)
 
 
@@ -939,6 +1349,48 @@ def _covariances(S, unit):
    return I, U.T @ U
 
 
+def _mcmle(chain, theta, observed, null, burnin, interval, size, max_iterations, tolerance):
+   """
+   Monte Carlo maximum likelihood (see :func:`ergm`): Hummel steps from ``theta`` with the chains
+   ``chain`` until the observed statistics are within ``tolerance`` of the sampled ones, then a last
+   sample at the estimate.
+
+   :param null: Coefficients the estimate moves halfway back to when the sample cannot move it.
+   :return: ``(theta, iterations, converged, last sample, information, Monte Carlo covariance)``.
+   """
+   B, p = chain.B, len(theta)
+   unit = lambda: np.repeat(np.arange(B) * 16, size) + np.tile(np.arange(size) * min(16, size) // size, B)   # batch means: 16 batches per chain
+   converged, it, stuck = False, 0, 0
+   for it in range(1, max_iterations + 1):
+      S, _ = chain.sample(theta, burnin, interval, size)
+      mean = S.mean(0)
+      C, M = _covariances(S, unit())
+      diff = mean - observed
+      Cinv = _pinv(C)
+      distance = math.sqrt(max(float(diff @ Cinv @ diff), 0.))   # about the error of theta, in standard errors
+      noise = math.sqrt(max(float(np.trace(Cinv @ M)), 0.))   # its Monte Carlo noise at the MLE (batch means: autocorrelated samples)
+      gamma = 1.
+      if not _in_hull(S, mean + 1.05 * (observed - mean)):   # Hummel stepping
+         lo, hi = 0., 1.
+         for _ in range(12):
+            g = (lo + hi) / 2
+            lo, hi = (g, hi) if _in_hull(S, mean + 1.05 * g * (observed - mean)) else (lo, g)
+         gamma = lo
+      stuck = stuck + 1 if gamma < 0.01 else 0
+      if stuck >= 2:   # the sample cannot move the estimate (e.g. frozen chains): halfway back to the null model
+         theta, stuck = (theta + null) / 2, 0
+         continue
+      theta = theta + _mcmle_step(S, mean + gamma * (observed - mean))
+      if gamma == 1 and distance < max(tolerance, 2 * math.sqrt(p / S.shape[0]), 2 * noise):
+         converged = True
+         break
+   if not converged:
+      warnings.warn(f"MCMC MLE did not converge in {max_iterations} iterations: the estimates may be unreliable (raise max_iterations, burnin or samplesize)")
+   S, _ = chain.sample(theta, burnin, interval, size)   # final sample, for the standard errors
+   I, V = _covariances(S, unit())
+   return theta, it, converged, S, I, V
+
+
 class ERGMFit:
    """
    A fitted exponential random graph model, as returned by :func:`ergm`.
@@ -959,6 +1411,8 @@ class ERGMFit:
       dependent ones), or ``None``.
    :ivar aic: Akaike information criterion, from ``loglik``, or ``None``.
    :ivar bic: Bayesian information criterion, with the number of dyads as sample size, or ``None``.
+   :ivar response: Edge attribute of the counts (count ERGMs), or ``None``.
+   :ivar reference: Reference measure of a count ERGM, as given, or ``None``.
    """
 
    def __init__(self, names, coef, cov, mcmc, observed, mple, method, iterations, converged, samples, loglik, dyads):
@@ -975,9 +1429,10 @@ class ERGMFit:
       self.aic = None if loglik is None else -2 * loglik + 2 * len(names)
       self.bic = None if loglik is None else -2 * loglik + math.log(dyads) * len(names)
 
-   def _keep(self, net, model, X, y, w):
+   def _keep(self, net, model, X, y, w, response = None, reference = None):
       """Keep the network, the model and the change statistic rows, for simulation and fit measures."""
       self._net, self._model, self._rows = net, model, (X, y, w)
+      self.response, self.reference = response, reference
       return self
 
    def _draw(self, count, burnin, interval, seed):
@@ -986,16 +1441,17 @@ class ERGMFit:
       observed network, each giving a network after ``burnin`` steps and then every ``interval``
       steps.
 
-      :return: List of ``(i, j)`` tie arrays (network wide node positions), and their statistics.
+      :return: List of ``(i, j, counts)`` arrays of the ties (network wide node positions; counts
+         ``None`` if not a count ERGM), and their statistics.
       """
       B = min(count, numba.get_num_threads())
-      chain = _Chains(self._model, B, seed)
+      chain = _Chains(self._model, B, seed, _reference(self.reference) if self.response is not None else (0, 0))
       ties, stats = [], []
       for r in range(math.ceil(count / B)):
          S, _ = chain.sample(self.coef.to_numpy(), burnin if r == 0 else 0, interval, 1)
          for b in range(B):
             e = chain.edges[b, :chain.count[b]]
-            ties.append((e[:, 0].copy(), e[:, 1].copy()))
+            ties.append((e[:, 0].copy(), e[:, 1].copy(), chain.Y[b, e[:, 0], e[:, 1]].copy() if self.response is not None else None))
             stats.append(S[b])
       return ties[:count], np.array(stats[:count])
 
@@ -1005,7 +1461,9 @@ class ERGMFit:
       coefficients, started at the observed network, give a network after ``burnin`` steps and
       then one every ``interval`` steps (several chains run in parallel threads). Simulated
       networks keep the nodes of the observed one, with their ids and attributes (see
-      :doc:`generators`); their edges take the attributes of observed edges, drawn at random.
+      :doc:`generators`); their edges take the attributes of observed edges, drawn at random. For
+      count ERGMs, the edges are the dyads with a nonzero count, and the edge attribute of the
+      counts (``response``) has the simulated counts.
 
       :param count: Number of networks.
       :param burnin: Steps of every chain before its first network.
@@ -1024,8 +1482,9 @@ class ERGMFit:
       from .generators import _randomize
       ties, _ = self._draw(count, burnin, interval, seed)
       out = []
-      for k, (i, j) in enumerate(ties):
-         make = lambda l, nodes, n0, m, loops, gen, i = i, j = j: (torch.as_tensor(i, device = nodes.device), torch.as_tensor(j, device = nodes.device))
+      for k, (i, j, y) in enumerate(ties):
+         make = lambda l, nodes, n0, m, loops, gen, i = i, j = j, y = y: (torch.as_tensor(i, device = nodes.device), torch.as_tensor(j, device = nodes.device)) + \
+            (() if y is None else ({self.response: torch.as_tensor(y, dtype = torch.float64, device = nodes.device)},))
          out.append(_randomize(self._net, None if seed is None else seed + k, make))
       return out
 
@@ -1038,22 +1497,29 @@ class ERGMFit:
       distance, ``inf`` for unreachable ones) and the statistics of the model. For every value
       the table gives the observed count, the minimum, mean and maximum of the simulated ones and
       the Monte Carlo p-value, :math:`\\min(1, 2 \\min(P(sim \\leq obs), P(sim \\geq obs)))`: small
-      values flag features of the network the model does not reproduce.
+      values flag features of the network the model does not reproduce. For count ERGMs, the
+      degrees, shared partners and distances are those of the dyads with a nonzero count, and
+      ``"value"`` adds the number of dyads with each count.
 
       :param count: Number of simulated networks.
       :param burnin: Steps of every chain before its first network.
       :param interval: Steps of every chain between networks.
       :param seed: Seed of the random numbers, or ``None``.
       :return: Dictionary from ``"model"``, ``"degree"`` (``"idegree"`` and ``"odegree"`` if
-         directed), ``"espartners"`` and ``"distance"`` to :class:`pandas.DataFrame` with columns
-         ``obs``, ``min``, ``mean``, ``max`` and ``MC p-value``.
+         directed), ``"espartners"``, ``"distance"`` (and ``"value"`` for count ERGMs) to
+         :class:`pandas.DataFrame` with columns ``obs``, ``min``, ``mean``, ``max`` and
+         ``MC p-value``.
       """
       from scipy.sparse.csgraph import shortest_path
       d = self._model.d
       n, directed = d.n, d.directed
       ties, stats = self._draw(count, burnin, interval, seed)
 
-      def features(A):
+      top = max([int(d.Y.max(initial = 0))] + [int(y.max(initial = 0)) for _, _, y in ties if y is not None]) if d.Y is not None else 0
+      dyads = np.triu_indices(n, 1) if not directed else np.nonzero(~np.eye(n, dtype = bool))
+
+      def features(A, Y = None):
+         A = (Y > 0).astype(np.uint8) if Y is not None else A
          if directed:
             out = {"idegree": np.bincount(A.sum(0), minlength = n), "odegree": np.bincount(A.sum(1), minlength = n)}
          else:
@@ -1065,16 +1531,18 @@ class ERGMFit:
          G = G[np.triu_indices(n, 1)] if not directed else G[~np.eye(n, dtype = bool)]
          G = np.where(np.isinf(G), n, G).astype(np.int64)   # unreachable last
          out["distance"] = np.bincount(G, minlength = n + 1)[1:]
+         if Y is not None:
+            out["value"] = np.bincount(Y[dyads], minlength = top + 1)
          return out
 
-      obs = features(d.A)
+      obs = features(d.A, d.Y)
       sims = []
-      for i, j in ties:
-         A = np.zeros((n, n), dtype = np.uint8)
-         A[i, j] = 1
+      for i, j, y in ties:
+         A = np.zeros((n, n), dtype = np.int64)
+         A[i, j] = 1 if y is None else y
          if not directed:
-            A |= A.T
-         sims.append(features(A))
+            A = A + A.T
+         sims.append(features(A.astype(np.uint8), None) if y is None else features(None, A))
 
       def table(o, S, index, trim = True):
          S = np.asarray(S, dtype = float)
@@ -1114,7 +1582,8 @@ class ERGMFit:
 
       :return: ``(r2, table)``: the pseudo-:math:`R^2` and a :class:`pandas.DataFrame` with columns
          ``pmvd`` and ``lmg``, by statistic.
-      :raises ValueError: If there are more than 16 statistics besides ``edges``.
+      :raises ValueError: If there are more than 16 statistics besides ``edges``, or for count
+         ERGMs (which have no logistic pseudo-likelihood).
 
       Example:
 
@@ -1124,6 +1593,8 @@ class ERGMFit:
          parts["pmvd"] / r2                                    # shares of the explained pseudo-likelihood
       """
       X, y, w = self._rows
+      if X is None:
+         raise ValueError("pseudo_r2 is for binary ERGMs: count ERGMs have no logistic pseudo-likelihood")
       names = list(self.coef.index)
       cols = [k for k, nm in enumerate(names) if nm != "edges"]
       p = len(cols)
@@ -1153,7 +1624,8 @@ class ERGMFit:
       return float(R[full]), out
 
    def __repr__(self):
-      text = f"{self.method} results:\n\n{self.summary.to_string(float_format = lambda x: f'{x:.5g}')}"
+      kind = "" if self.response is None else f" (counts {self.response!r}, reference {self.reference})"
+      text = f"{self.method} results{kind}:\n\n{self.summary.to_string(float_format = lambda x: f'{x:.5g}')}"
       if self.loglik is not None:
          text += f"\n\nlog-likelihood {self.loglik:.4f}, AIC {self.aic:.4f}, BIC {self.bic:.4f}"
       if self.method == "MCMC MLE":
@@ -1162,9 +1634,10 @@ class ERGMFit:
 
 
 @_higher_order()
-def ergm(net, formula, method = "mcmc", covariates = None, samplesize = 1024, burnin = 16384, interval = 1024, max_iterations = 20, tolerance = 0.1, chains = None, seed = None):
+def ergm(net, formula, method = "mcmc", covariates = None, samplesize = 1024, burnin = 16384, interval = 1024, max_iterations = 20, tolerance = 0.1, chains = None, seed = None, response = None, reference = "Poisson"):
    """
-   Fit an exponential random graph model (ERGM), as R's ``ergm()``.
+   Fit an exponential random graph model (ERGM), as R's ``ergm()``, of the ties of a network or,
+   with ``response``, of a count edge attribute (count ERGMs, see below).
 
    The model gives every network :math:`y` the probability
    :math:`P_\\theta(y) = e^{\\theta^T g(y)} / \\kappa(\\theta)`, with :math:`g` the statistics of
@@ -1193,7 +1666,8 @@ def ergm(net, formula, method = "mcmc", covariates = None, samplesize = 1024, bu
    coefficients are updated until the observed statistics are within ``tolerance`` standard
    deviations of the mean sampled ones (Mahalanobis distance, which is about the distance of the
    estimate from the MLE in standard errors; at least twice its Monte Carlo noise,
-   :math:`2 \\sqrt{p / samplesize}`); a last sample at the estimate gives the standard errors.
+   :math:`2 \\sqrt{p / samplesize}` for independent samples, more when consecutive samples are
+   correlated, from batch means); a last sample at the estimate gives the standard errors.
    When the MPLE is infinite or very large (separation), the chains start from a ridge penalized
    MPLE; if the sample cannot move the estimate for two iterations, the coefficients go halfway
    back to a density only model. A model that only produces empty or complete networks
@@ -1236,6 +1710,42 @@ def ergm(net, formula, method = "mcmc", covariates = None, samplesize = 1024, bu
    model (R's default ``fixed = FALSE`` estimates it as a curved ERGM, not supported here). Self
    loops are left out, parallel edges count once, and the network is the union of its components.
 
+   **Count ERGMs** (Krivitsky, 2012; R's ``ergm.count``, with ``response = ...``) model the
+   non-negative integer values :math:`y_{ij}` of the edge attribute ``response`` on all the dyads
+   (0 for pairs of nodes not joined; parallel edges are summed):
+   :math:`P_\\theta(y) = h(y) e^{\\theta^T g(y)} / \\kappa(\\theta)`, with the reference measure
+   :math:`h(y) = \\prod_{ij} h(y_{ij})` the distribution of the counts when :math:`\\theta = 0`:
+   ``reference = "Poisson"`` (:math:`1 / y_{ij}!`: with ``sum`` alone, independent Poisson
+   counts), ``"Geometric"`` (1) or ``"Binomial(m)"`` (:math:`\\binom{m}{y_{ij}}`, counts up to
+   ``m``). Terms, with R's names:
+
+   * ``sum(pow = 1)``: sum of the counts (to the power ``pow``), the intercept of most models;
+     ``nonzero``: number of dyads with a nonzero count (zero inflation or deflation);
+   * ``atleast(threshold = 0)``, ``atmost``, ``greaterthan``, ``smallerthan``,
+     ``equalto(value = 0, tolerance = 0)``: number of dyads with such counts;
+   * ``CMP``: :math:`\\sum_{ij} \\log y_{ij}!`, which makes a Poisson reference Conway-Maxwell-Poisson:
+     a positive coefficient for overdispersion, a negative one for underdispersion;
+   * ``mutual(form = "min")`` (directed): :math:`\\sum_{i < j}` of :math:`\\min(y_{ij}, y_{ji})`, of
+     :math:`-|y_{ij} - y_{ji}|` (``"nabsdiff"``) or of :math:`\\sqrt{y_{ij} y_{ji}}`
+     (``"geometric"``);
+   * ``nodecov``, ``nodeicov``, ``nodeocov``, ``nodefactor``, ``nodeifactor``, ``nodeofactor``,
+     ``nodematch``, ``nodemix``, ``absdiff``, ``edgecov``, with ``form = "sum"`` (default): the
+     binary statistic with every tie counted :math:`y_{ij}` times (e.g. ``nodematch.sum.city``,
+     :math:`\\sum_{ij} y_{ij} 1(c_i = c_j)`, a Poisson regression effect), or ``form = "nonzero"``:
+     the binary statistic of the dyads with a nonzero count (``nodematch.nonzero.city``);
+   * the other terms (``triangle``, ``gwesp``, ``degree``, ...): their binary statistic on the dyads
+     with a nonzero count, as R's ``B(~term, form = "nonzero")``.
+
+   Estimation is as for binary ERGMs: given the rest of the network, the count of every dyad has a
+   distribution over :math:`0, 1, 2, \\ldots` proportional to :math:`h(v) e^{\\theta^T
+   \\Delta_{ij}(v)}`; the (pseudo-)likelihood of these distributions gives the exact MLE of dyad
+   independent models, and otherwise the MPLE from which the MCMC MLE starts. Networks are sampled
+   by Metropolis-Hastings, choosing a dyad (a nonzero one half of the time, as the tie / no tie
+   proposal) and a nearby count. A model whose counts grow without bound (not normalizable, e.g. a
+   ``CMP`` coefficient of at least 1) triggers a warning. R's ``transitiveweights`` and
+   ``cyclicalweights`` are not supported. R reports the log-likelihood of count ERGMs relative to
+   :math:`\\theta = 0` (its null deviance is 0); ``loglik`` here is :math:`\\log P_{\\hat\\theta}(y)`.
+
    :param net: A :class:`~graphoskop.Network`, neither multilayer nor bipartite.
    :param formula: Model formula, as in R, with or without ``net ~``:
       ``"edges + nodematch('city', diff = TRUE) + gwesp(0.5, fixed = TRUE)"``.
@@ -1249,11 +1759,16 @@ def ergm(net, formula, method = "mcmc", covariates = None, samplesize = 1024, bu
    :param chains: Number of chains, run in parallel threads; ``None`` for the number of Numba
       threads (by default, the number of CPU cores).
    :param seed: Seed of the random numbers, or ``None`` for a random seed.
+   :param response: Numeric edge attribute of non-negative integer counts, for a count ERGM, or
+      ``None`` for a binary ERGM of the ties.
+   :param reference: Reference measure of a count ERGM, as R's ``reference = ~...``:
+      ``"Poisson"``, ``"Geometric"`` or ``"Binomial(m)"``.
    :return: :class:`ERGMFit`.
    :raises ValueError: For unknown terms or arguments, terms that do not apply to the network
-      (e.g. ``mutual`` on an undirected one), attributes with several values for some node, or
-      multilayer or bipartite networks.
-   :raises KeyError: For missing node attributes or dyadic covariates.
+      (e.g. ``mutual`` on an undirected one), attributes with several values for some node,
+      multilayer or bipartite networks, counts that are not non-negative integers (or exceed the
+      trials of a binomial reference), or an unknown reference.
+   :raises KeyError: For missing node attributes, dyadic covariates or ``response``.
 
    Example:
 
@@ -1269,15 +1784,28 @@ def ergm(net, formula, method = "mcmc", covariates = None, samplesize = 1024, bu
 
       trade = gsk.load_network("trade.tsv")                                # another relation, same nodes
       fit = gsk.ergm(net, "edges + edgecov('trade', 'weight')", covariates = {"trade": trade})
+
+      calls = gsk.load_network("calls.tsv", "nodes.tsv", directed = True)  # edge attribute calls: counts
+      fit = gsk.ergm(calls, "sum + nonzero + nodematch('city') + CMP", response = "calls")   # exact MLE
+      fit = gsk.ergm(calls, "sum + nonzero + mutual('min') + gwesp(0.5, fixed = TRUE)", response = "calls", seed = 1)
    """
    if method not in ("mcmc", "mple"):
       raise ValueError(f"method must be 'mcmc' or 'mple', got {method!r}")
-   d = _Data(net, covariates)
+   ref = _reference(reference) if response is not None else (0, 0)
+   d = _Data(net, covariates, response)
+   if ref[0] == 2 and d.Y.max(initial = 0) > ref[1]:
+      raise ValueError(f"counts up to {d.Y.max()} exceed the {ref[1]} trials of the binomial reference")
    model = _Model(d, formula)
    names, p = model.names, len(model.names)
-   observed = model.stat(d.A)
-   X, y, w = _change_rows(model, d)
-   theta, cov, ll, H = _logistic(X, y, w)
+   if model.valued:
+      observed = model.vstat(d.Y)
+      rows = _CountRows(model, d, ref)
+      theta, cov, ll, H = rows.fit()
+      X = y = w = None
+   else:
+      observed = model.stat(d.A)
+      X, y, w = _change_rows(model, d)
+      theta, cov, ll, H = _logistic(X, y, w)
    mple = pd.Series(theta, index = names)
    if np.linalg.matrix_rank(H, hermitian = True) < p:
       warnings.warn("some statistics are linearly dependent (e.g. nodefactor with nodemix of the same attribute): their coefficients are not identifiable")
@@ -1285,65 +1813,53 @@ def ergm(net, formula, method = "mcmc", covariates = None, samplesize = 1024, bu
    if extreme:
       warnings.warn("the MPLE has very large coefficients: the observed statistics may be at their extreme (infinite estimates)")
    obs = pd.Series(observed, index = names)
+   keep = lambda fit: fit._keep(net, model, X, y, w, response, reference if response is not None else None)
    if method == "mple" or model.independent:
-      return ERGMFit(names, theta, cov, np.zeros((p, p)), obs, mple, "MLE" if model.independent else "MPLE", 0, True, None, ll, d.dyads)._keep(net, model, X, y, w)
+      return keep(ERGMFit(names, theta, cov, np.zeros((p, p)), obs, mple, "MLE" if model.independent else "MPLE", 0, True, None, ll, d.dyads))
 
    # Monte Carlo maximum likelihood
    B = chains or numba.get_num_threads()
    size = math.ceil(samplesize / B)
-   chain = _Chains(model, B, seed)
-   unit = lambda: np.repeat(np.arange(B) * 16, size) + np.tile(np.arange(size) * min(16, size) // size, B)   # batch means: 16 batches per chain
+   chain = _Chains(model, B, seed, ref)
    if extreme:   # start from a ridge penalized MPLE, which is finite
-      scale = float(((X ** 2) * w[:, None]).sum(0).mean()) / 4   # typical curvature of the log-likelihood
-      for ridge in (1e-3, 1e-2, 1e-1, 1., 10.):
-         theta = _logistic(X, y, w, ridge * scale)[0]
+      if model.valued:
+         scale = float(np.diag(rows.evaluate(np.zeros(p), np.arange(p))[2]).mean())
+         fit = lambda r: rows.fit(ridge = r * scale)[0]
+      else:
+         scale = float(((X ** 2) * w[:, None]).sum(0).mean()) / 4   # typical curvature of the log-likelihood
+         fit = lambda r: _logistic(X, y, w, r * scale)[0]
+      for r in (1e-3, 1e-2, 1e-1, 1., 10.):
+         theta = fit(r)
          if np.abs(theta).max() <= 10:
             break
-   null = np.zeros(p)   # density only
-   if "edges" in names:
-      m = observed[names.index("edges")]
-      null[names.index("edges")] = math.log(max(m, 0.5) / max(d.dyads - m, 0.5))
-   converged, it, stuck = False, 0, 0
-   for it in range(1, max_iterations + 1):
-      S, _ = chain.sample(theta, burnin, interval, size)
-      mean = S.mean(0)
-      C, _ = _covariances(S, unit())
-      diff = mean - observed
-      distance = math.sqrt(max(float(diff @ _pinv(C) @ diff), 0.))   # about the error of theta, in standard errors
-      gamma = 1.
-      if not _in_hull(S, mean + 1.05 * (observed - mean)):   # Hummel stepping
-         lo, hi = 0., 1.
-         for _ in range(12):
-            g = (lo + hi) / 2
-            lo, hi = (g, hi) if _in_hull(S, mean + 1.05 * g * (observed - mean)) else (lo, g)
-         gamma = lo
-      stuck = stuck + 1 if gamma < 0.01 else 0
-      if stuck >= 2:   # the sample cannot move the estimate (e.g. frozen chains): halfway back to the null model
-         theta, stuck = (theta + null) / 2, 0
-         continue
-      theta = theta + _mcmle_step(S, mean + gamma * (observed - mean))
-      if gamma == 1 and distance < max(tolerance, 2 * math.sqrt(p / S.shape[0])):
-         converged = True
-         break
-   if not converged:
-      warnings.warn(f"MCMC MLE did not converge in {max_iterations} iterations: the estimates may be unreliable (raise max_iterations, burnin or samplesize)")
-   S, _ = chain.sample(theta, burnin, interval, size)   # final sample, for the standard errors
-   if ((chain.count == 0) | (chain.count == d.dyads)).mean() > 0.5:
-      warnings.warn("the model looks degenerate: most sampled networks are empty or complete")
-   I, V = _covariances(S, unit())
+   if model.valued:   # null model: the dyad independent terms alone
+      null = rows.fit(cols = np.nonzero(model.col_independent)[0])[0] if model.col_independent.any() else np.zeros(p)
+   else:   # density only
+      null = np.zeros(p)
+      if "edges" in names:
+         m = observed[names.index("edges")]
+         null[names.index("edges")] = math.log(max(m, 0.5) / max(d.dyads - m, 0.5))
+   theta, it, converged, S, I, V = _mcmle(chain, theta, observed, null, burnin, interval, size, max_iterations, tolerance)
+   if model.valued and chain.top.max() >= _COUNT_CAP:
+      warnings.warn(f"the sampled counts reached {_COUNT_CAP}: the model looks degenerate (not normalizable)")
+   elif ((chain.count == 0) | ((chain.count == d.dyads) & (not model.valued))).mean() > 0.5:
+      warnings.warn("the model looks degenerate: most sampled networks are empty" + ("" if model.valued else " or complete"))
    Iinv = _pinv(I)
-   return ERGMFit(names, theta, Iinv, Iinv @ V @ Iinv, obs, mple, "MCMC MLE", it, converged, pd.DataFrame(S, columns = names), None, d.dyads)._keep(net, model, X, y, w)
+   return keep(ERGMFit(names, theta, Iinv, Iinv @ V @ Iinv, obs, mple, "MCMC MLE", it, converged, pd.DataFrame(S, columns = names), None, d.dyads))
 
 
 @_higher_order()
-def ergm_statistics(net, formula, covariates = None):
+def ergm_statistics(net, formula, covariates = None, response = None):
    """
    Network statistics of an ERGM formula: the values of the statistics :math:`g(y)` of the
-   network, as R's ``summary(net ~ ...)``.
+   network, as R's ``summary(net ~ ...)`` (``summary(net ~ ..., response = ...)`` for count
+   ERGMs).
 
    :param net: A :class:`~graphoskop.Network`, neither multilayer nor bipartite.
    :param formula: Model formula (see :func:`ergm`).
    :param covariates: Dyadic covariates for ``edgecov`` terms (see :func:`ergm`).
+   :param response: Edge attribute of the counts, for the statistics of a count ERGM (see
+      :func:`ergm`), or ``None``.
    :return: :class:`pandas.Series` of statistics, by name.
    :raises ValueError: See :func:`ergm`.
 
@@ -1355,7 +1871,8 @@ def ergm_statistics(net, formula, covariates = None):
 
       net = gsk.load_network("edges.tsv", "nodes.tsv")
       gsk.ergm_statistics(net, "edges + triangle + nodematch('city')")
+      gsk.ergm_statistics(net, "sum + nonzero + nodematch('city')", response = "weight")
    """
-   d = _Data(net, covariates)
+   d = _Data(net, covariates, response)
    model = _Model(d, formula)
-   return pd.Series(model.stat(d.A), index = model.names)
+   return pd.Series(model.vstat(d.Y) if model.valued else model.stat(d.A), index = model.names)

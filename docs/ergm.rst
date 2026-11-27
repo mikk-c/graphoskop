@@ -60,6 +60,12 @@ Exponential random graphs
    fit.coef, fit.stderr, fit.converged
    fit.samples.mean() - fit.observed                                 # sampled statistics around the observed ones
 
+   # count ERGMs of an edge attribute (number of calls), as R's ergm.count
+   gsk.ergm_statistics(net, "sum + nonzero + nodematch('city')", response = "calls")
+   fit = gsk.ergm(net, "sum + nonzero + nodematch('city') + CMP", response = "calls", reference = "Poisson")
+   fit = gsk.ergm(net, "sum + nonzero + nodematch('city') + gwesp(0.5, fixed = TRUE)", response = "calls", seed = 1)
+   fit.simulate(10, seed = 2)                                        # networks with simulated calls
+
 Fitting
 ~~~~~~~
 

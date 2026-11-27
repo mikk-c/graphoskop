@@ -10,6 +10,7 @@ induced subgraphs, Section 29.1 (Induced); ego networks, Section 30.1 (Ego Netwo
 
 .. code-block:: python
 
+   import numpy as np
    import graphoskop as gsk
 
    net = gsk.load_network("trust.tsv", directed = True)          # columns weight, sign
@@ -25,6 +26,7 @@ induced subgraphs, Section 29.1 (Induced); ego networks, Section 30.1 (Ego Netwo
    scc = gsk.to_strongly_connected(net)                            # one component per strongly connected component
    rev = gsk.flip_edge_direction(net)                              # all edges reversed: A^T
    rev = gsk.flip_edge_direction(net, ("alice", "bob"))            # only alice -> bob, now bob -> alice
+   same = gsk.reorder_nodes(other, np.concatenate(net.node_ids))   # other's nodes in the order of net's
 
 Nodes and edges are added or removed one at a time, from any iterable, or from a
 :class:`pandas.DataFrame` table. Missing attributes are NaN, except edge weights, which default to 1.
@@ -54,6 +56,8 @@ networks, and :func:`~graphoskop.signed_network`.
 .. autofunction:: graphoskop.remove_parallel_edges
 
 .. autofunction:: graphoskop.remove_self_loops
+
+.. autofunction:: graphoskop.reorder_nodes
 
 .. autofunction:: graphoskop.subgraph
 

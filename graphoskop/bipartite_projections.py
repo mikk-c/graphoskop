@@ -18,7 +18,18 @@ The similarity projections (:func:`cosine_similarity_projection`,
 :func:`pearson_correlation_projection`, :func:`inverse_euclidean_projection`) compare instead the
 whole rows of :math:`B` of two kept nodes, as vectors over all the nodes of the other type. They
 take the dot products from the paths and the rest from the sums and sums of squares of each row,
-so they too only connect (and only compute) the pairs of kept nodes sharing a neighbor.
+so by default they too only connect (and only compute) the pairs of kept nodes sharing a
+neighbor.
+
+By default, kept nodes sharing no neighbor are not connected. With ``all_pairs = True`` every pair
+of kept nodes is (every ordered pair in directed projections; in multilayer networks, every pair
+in the same layer), even those whose weight is 0: they get weight 0, except in
+:func:`pearson_correlation_projection` and :func:`inverse_euclidean_projection`, where the
+similarity of such a pair is not 0 and is computed from the sums and sums of squares of its rows
+(their dot product is 0). Zero weights are still edges: they count in degrees, paths and
+components (the projection of each layer is then connected). With :math:`k` kept nodes, the
+projection has :math:`k (k - 1) / 2` edges (:math:`k (k - 1)` if directed), a quadratic memory
+cost: a warning is issued above ten million.
 
 All functions generate the paths of length two explicitly, :math:`\\sum_c d_c (d_c - 1) / 2` of
 them (:math:`\\sum_c d^{in}_c d^{out}_c` if directed), in batches of about ``batch_size`` paths,
@@ -48,6 +59,9 @@ import torch
 
 from ._policy import _higher_order
 from .network import BIPARTITE, _build, _node_codes, _node_table, _node_types, _positions, _qualitative_rows, _categorize, _quiet_sparse, _release_memory
+
+#: Number of pairs above which ``all_pairs = True`` warns.
+_MANY_PAIRS = 10 ** 7
 
 
 def _biadjacency(net, node_type, weight):
@@ -235,7 +249,37 @@ def _weight(net, weight):
    return weight
 
 
-def _paths(net, node_type, weight, value, batch_size):
+def _all_pairs(net, rows, i, j, v):
+   """
+   Projection entries completed with every missing pair of kept nodes, with value 0: all pairs
+   (ordered if ``net`` is directed) of the same layer in multilayer networks. Warns above
+   ``_MANY_PAIRS`` pairs.
+
+   :param net: Bipartite network.
+   :param rows: Positions of the kept nodes in the network wide node order.
+   :param i: Row of each entry (index among the kept nodes), sorted as returned by :func:`_paths`.
+   :param j: Column of each entry.
+   :param v: Value of each entry.
+   :return: The entries ``(i, j, v)`` of all pairs, ``i < j`` in undirected networks.
+   """
+   k, dev = len(rows), v.device
+   lay = _node_codes(net)[0][rows] if net.layer_labels is not None else np.zeros(k, dtype = np.int64)
+   sizes = np.bincount(lay)
+   n = int((sizes * (sizes - 1)).sum()) // (1 if net.directed else 2)
+   if n > _MANY_PAIRS:
+      warnings.warn(f"all_pairs = True: the projection will have {n:,} edges, which can take much time and memory")
+   keys = []
+   for g in np.flatnonzero(sizes > 1):
+      nodes = torch.as_tensor(np.flatnonzero(lay == g), device = dev)
+      a, b = nodes[torch.triu_indices(len(nodes), len(nodes), 1, device = dev)]
+      keys += [a * k + b, b * k + a] if net.directed else [a * k + b]
+   keys = torch.sort(torch.cat(keys)).values if keys else torch.zeros(0, dtype = torch.long, device = dev)
+   V = torch.zeros(len(keys), dtype = v.dtype, device = dev)
+   V[torch.searchsorted(keys, i * k + j)] = v
+   return keys // k, keys % k, V
+
+
+def _paths(net, node_type, weight, value, batch_size, all_pairs = False):
    """
    Sums of a value over the paths of length two between kept nodes, generated explicitly in
    batches (see the module description for time and memory).
@@ -247,9 +291,12 @@ def _paths(net, node_type, weight, value, batch_size):
       its other node and the strength of every other node (sum of the weights of its edges, in
       both directions), returning the value of each path.
    :param batch_size: Target number of paths per batch.
+   :param all_pairs: Also return the pairs of kept nodes joined by no path, with value 0 (see
+      :func:`_all_pairs`).
    :return: Positions of the kept nodes in the network wide node order, the strength of each kept
       node (sum of the weights of its edges, in both directions), and the projection entries
-      ``(i, j, v)``: one per pair of kept nodes joined by a path, ``i < j`` in undirected networks.
+      ``(i, j, v)``: one per pair of kept nodes joined by a path (every pair if ``all_pairs``),
+      ``i < j`` in undirected networks.
    """
    rows, B_out, B_in = _biadjacency(net, node_type, weight)
    k = len(rows)
@@ -282,18 +329,21 @@ def _paths(net, node_type, weight, value, batch_size):
    i, j, v = (torch.cat(x) if x else e for x, e in ((i, empty), (j, empty), (vals, w1[:0])))
    del vals
    _release_memory()   # batch buffers, before building the network
+   if all_pairs:
+      i, j, v = _all_pairs(net, rows, i, j, v)
    return rows, kstrength, i, j, v
 
 
 @_higher_order()
-def simple_count_projection(net, node_type, weight = "weight", batch_size = 2 ** 24):
+def simple_count_projection(net, node_type, weight = "weight", batch_size = 2 ** 24, all_pairs = False):
    """
    Projection counting the shared neighbors, weighted: two kept nodes :math:`a` and :math:`b` are
    connected with weight :math:`\\sum_c B_{ac} B_{bc}`, i.e. :math:`B B^T`
    (:math:`B_{out} B_{in}` in directed networks), summing over the nodes :math:`c` of the other
    type they share (paths of length two in directed networks, see the module description). With
    unit weights (``weight = None``) this is the number of shared neighbors, parallel edges
-   counting as many times as they appear. Kept nodes sharing no neighbor stay as isolated nodes.
+   counting as many times as they appear. Kept nodes sharing no neighbor stay as isolated nodes,
+   unless ``all_pairs = True``.
 
    :param net: A bipartite :class:`~graphoskop.Network`.
    :param node_type: Value of :data:`~graphoskop.BIPARTITE` of the nodes to keep, one of
@@ -303,6 +353,8 @@ def simple_count_projection(net, node_type, weight = "weight", batch_size = 2 **
       attribute.
    :param batch_size: Target number of paths of length two per batch (see the module
       description).
+   :param all_pairs: Connect every pair of kept nodes, also those sharing no neighbor (see the
+      module description); a warning is issued above ten million pairs.
    :return: The projection, a new unipartite :class:`~graphoskop.Network`, directed if ``net`` is,
       with the edge attribute ``"weight"``.
    :raises ValueError: If ``net`` is not bipartite, or has no node of type ``node_type``.
@@ -320,19 +372,20 @@ def simple_count_projection(net, node_type, weight = "weight", batch_size = 2 **
       users.get_edge_attribute("weight")
    """
    weight = _weight(net, weight)
-   rows, _, i, j, v = _paths(net, node_type, weight, lambda wa, wb, c, strength: wa * wb, batch_size)
+   rows, _, i, j, v = _paths(net, node_type, weight, lambda wa, wb, c, strength: wa * wb, batch_size, all_pairs)
    return _projection(net, rows, i, j, v, weight = weight)
 
 
 @_higher_order()
-def hist_intersection_projection(net, node_type, weight = "weight", batch_size = 2 ** 24):
+def hist_intersection_projection(net, node_type, weight = "weight", batch_size = 2 ** 24, all_pairs = False):
    """
    Histogram intersection projection: two kept nodes :math:`a` and :math:`b` are connected with
    weight :math:`\\sum_c \\min(B_{ac}, B_{bc})`, summing over the nodes :math:`c` of the other type
    they share (over the paths :math:`a \\to c \\to b` in directed networks, see the module
    description). Parallel edges are first summed. With unit weights (``weight = None``) this is
    the number of shared neighbors, as in :func:`simple_count_projection`. Kept nodes sharing no
-   neighbor stay as isolated nodes.
+   neighbor stay as isolated nodes,
+   unless ``all_pairs = True``.
 
    A sum of minima is not a matrix product, so the paths of length two are generated explicitly,
    :math:`\\sum_c d_c (d_c - 1) / 2` of them (:math:`\\sum_c d^{in}_c d^{out}_c` if directed), in
@@ -347,6 +400,8 @@ def hist_intersection_projection(net, node_type, weight = "weight", batch_size =
       ``net.bipartite_labels``.
    :param weight: Name of the edge attribute used as edge weight, or ``None`` for unit weights.
    :param batch_size: Target number of paths of length two per batch.
+   :param all_pairs: Connect every pair of kept nodes, also those sharing no neighbor (see the
+      module description); a warning is issued above ten million pairs.
    :return: The projection, a new unipartite :class:`~graphoskop.Network`, directed if ``net`` is,
       with the edge attribute ``"weight"``.
    :raises ValueError: If ``net`` is not bipartite, or has no node of type ``node_type``.
@@ -364,12 +419,12 @@ def hist_intersection_projection(net, node_type, weight = "weight", batch_size =
       users = gsk.hist_intersection_projection(net, "user", batch_size = 2 ** 22)    # less memory
    """
    weight = _weight(net, weight)
-   rows, _, i, j, v = _paths(net, node_type, weight, lambda wa, wb, c, strength: torch.minimum(wa, wb), batch_size)
+   rows, _, i, j, v = _paths(net, node_type, weight, lambda wa, wb, c, strength: torch.minimum(wa, wb), batch_size, all_pairs)
    return _projection(net, rows, i, j, v, weight = weight)
 
 
 @_higher_order()
-def hyperbolic_projection(net, node_type, weight = "weight", batch_size = 2 ** 24):
+def hyperbolic_projection(net, node_type, weight = "weight", batch_size = 2 ** 24, all_pairs = False):
    """
    Newman's hyperbolic projection: every node :math:`c` of the other type shared by two kept nodes
    :math:`a` and :math:`b` counts :math:`1 / k_c`, with :math:`k_c` the degree of :math:`c`, so
@@ -381,7 +436,8 @@ def hyperbolic_projection(net, node_type, weight = "weight", batch_size = 2 ** 2
    Parallel edges are summed, so with unit weights they count as many times as they appear. In
    directed networks the sum runs over the paths :math:`a \\to c \\to b` (see the module
    description), and :math:`s_c` sums the edges of :math:`c` in both directions. Kept nodes
-   sharing no neighbor stay as isolated nodes.
+   sharing no neighbor stay as isolated nodes,
+   unless ``all_pairs = True``.
 
    :param net: A bipartite :class:`~graphoskop.Network`.
    :param node_type: Value of :data:`~graphoskop.BIPARTITE` of the nodes to keep, one of
@@ -391,6 +447,8 @@ def hyperbolic_projection(net, node_type, weight = "weight", batch_size = 2 ** 2
       attribute.
    :param batch_size: Target number of paths of length two per batch (see the module
       description).
+   :param all_pairs: Connect every pair of kept nodes, also those sharing no neighbor (see the
+      module description); a warning is issued above ten million pairs.
    :return: The projection, a new unipartite :class:`~graphoskop.Network`, directed if ``net`` is,
       with the edge attribute ``"weight"``.
    :raises ValueError: If ``net`` is not bipartite, or has no node of type ``node_type``.
@@ -406,12 +464,12 @@ def hyperbolic_projection(net, node_type, weight = "weight", batch_size = 2 ** 2
       authors = gsk.hyperbolic_projection(net, "author", weight = None)   # co-authorship, large papers count less
    """
    weight = _weight(net, weight)
-   rows, _, i, j, v = _paths(net, node_type, weight, lambda wa, wb, c, strength: _ratio(wa * wb, strength[c]), batch_size)
+   rows, _, i, j, v = _paths(net, node_type, weight, lambda wa, wb, c, strength: _ratio(wa * wb, strength[c]), batch_size, all_pairs)
    return _projection(net, rows, i, j, v, weight = weight)
 
 
 @_higher_order()
-def resource_allocation_projection(net, node_type, lambd = 1, weight = "weight", batch_size = 2 ** 24):
+def resource_allocation_projection(net, node_type, lambd = 1, weight = "weight", batch_size = 2 ** 24, all_pairs = False):
    """
    Resource allocation projections (Zhou et al.): ProbS (mass diffusion), HeatS (heat conduction)
    and their hybrid. They start from the hyperbolic sum
@@ -437,7 +495,8 @@ def resource_allocation_projection(net, node_type, lambd = 1, weight = "weight",
    directed, with both directions of every pair if ``net`` is undirected. Parallel edges are
    summed. In directed networks :math:`H` sums over the paths :math:`a \\to c \\to b` (see the
    module description), and strengths sum the edges in both directions. Kept nodes sharing no
-   neighbor stay as isolated nodes.
+   neighbor stay as isolated nodes,
+   unless ``all_pairs = True``.
 
    :param net: A bipartite :class:`~graphoskop.Network`.
    :param node_type: Value of :data:`~graphoskop.BIPARTITE` of the nodes to keep, one of
@@ -448,6 +507,8 @@ def resource_allocation_projection(net, node_type, lambd = 1, weight = "weight",
       attribute.
    :param batch_size: Target number of paths of length two per batch (see the module
       description).
+   :param all_pairs: Connect every pair of kept nodes, also those sharing no neighbor (see the
+      module description); a warning is issued above ten million pairs.
    :return: The projection, a new unipartite :class:`~graphoskop.Network` with the edge attribute
       ``"weight"``.
    :raises ValueError: If ``lambd`` is not between 0 and 1, if ``net`` is not bipartite, or if it
@@ -468,7 +529,7 @@ def resource_allocation_projection(net, node_type, lambd = 1, weight = "weight",
    if not 0 <= lambd <= 1:
       raise ValueError(f"lambd must be between 0 and 1, got {lambd}")
    weight = _weight(net, weight)
-   rows, ks, i, j, v = _paths(net, node_type, weight, lambda wa, wb, c, strength: _ratio(wa * wb, strength[c]), batch_size)
+   rows, ks, i, j, v = _paths(net, node_type, weight, lambda wa, wb, c, strength: _ratio(wa * wb, strength[c]), batch_size, all_pairs)
    directed = net.directed or lambd != 0.5
    if directed and not net.directed:   # H is symmetric: both directions of every pair
       i, j, v = torch.cat([i, j]), torch.cat([j, i]), torch.cat([v, v])
@@ -478,7 +539,7 @@ def resource_allocation_projection(net, node_type, lambd = 1, weight = "weight",
 
 
 @_higher_order()
-def random_walk_projection(net, node_type, directed = False, weight = "weight", batch_size = 2 ** 24):
+def random_walk_projection(net, node_type, directed = False, weight = "weight", batch_size = 2 ** 24, all_pairs = False):
    """
    Random walk projection (YCN, Yildirim and Coscia, 2014): the weight from :math:`a` to :math:`b`
    is the probability that a random walker on the bipartite network moves from :math:`a` to
@@ -496,7 +557,8 @@ def random_walk_projection(net, node_type, directed = False, weight = "weight", 
    eigenvector is computed: :math:`U_{a \\to b} = H_{ab} s_b / (s_a S)`, with :math:`H` the
    hyperbolic sum of :func:`hyperbolic_projection`. With ``directed = False`` the two directions
    are averaged, :math:`(U_{a \\to b} + U_{b \\to a}) / 2`. Parallel edges are summed. Kept nodes
-   sharing no neighbor stay as isolated nodes.
+   sharing no neighbor stay as isolated nodes,
+   unless ``all_pairs = True``.
 
    This is the stationary distribution of the whole network, so on networks with several
    components, weights are comparable across components (the reference implementation takes an
@@ -513,6 +575,8 @@ def random_walk_projection(net, node_type, directed = False, weight = "weight", 
       attribute.
    :param batch_size: Target number of paths of length two per batch (see the module
       description).
+   :param all_pairs: Connect every pair of kept nodes, also those sharing no neighbor (see the
+      module description); a warning is issued above ten million pairs.
    :return: The projection, a new unipartite :class:`~graphoskop.Network` with the edge attribute
       ``"weight"``.
    :raises ValueError: If ``net`` is directed (the walk is then not reversible), is not
@@ -532,7 +596,7 @@ def random_walk_projection(net, node_type, directed = False, weight = "weight", 
    if net.directed:
       raise ValueError("the random walk projection is defined on undirected bipartite networks")
    weight = _weight(net, weight)
-   rows, ks, i, j, v = _paths(net, node_type, weight, lambda wa, wb, c, strength: _ratio(wa * wb, strength[c]), batch_size)
+   rows, ks, i, j, v = _paths(net, node_type, weight, lambda wa, wb, c, strength: _ratio(wa * wb, strength[c]), batch_size, all_pairs)
    ks = ks.to(v.dtype)
    if net.layer_labels is None:
       v = v / ks.sum()
@@ -546,7 +610,7 @@ def random_walk_projection(net, node_type, directed = False, weight = "weight", 
    return _projection(net, rows, i, j, v, directed, weight)
 
 
-def _similarity_projection(net, node_type, weight, batch_size, similarity):
+def _similarity_projection(net, node_type, weight, batch_size, all_pairs, similarity):
    """
    Projection weighting every pair of kept nodes sharing a neighbor by a similarity of their rows
    of the biadjacency matrix (out-vector of the first node and in-vector of the second in directed
@@ -556,12 +620,13 @@ def _similarity_projection(net, node_type, weight, batch_size, similarity):
    :param node_type: Value of :data:`~graphoskop.BIPARTITE` of the kept nodes.
    :param weight: Edge attribute name, or ``"weight"`` with fallback to unit weights.
    :param batch_size: Target number of paths per batch.
+   :param all_pairs: Connect every pair of kept nodes (dot product 0 if they share no neighbor).
    :param similarity: Function of ``(dot, sa, qa, sb, qb, m)``: dot product, sum and sum of squares
       of the two vectors and their length, as float64 tensors, one value per pair.
    :return: The projection.
    """
    weight = _weight(net, weight)
-   rows, _, i, j, dot = _paths(net, node_type, weight, lambda wa, wb, c, strength: wa.double() * wb.double(), batch_size)
+   rows, _, i, j, dot = _paths(net, node_type, weight, lambda wa, wb, c, strength: wa.double() * wb.double(), batch_size, all_pairs)
    _, B_out, B_in = _biadjacency(net, node_type, weight)
    k = len(rows)
    a, wa = B_out.indices()[0], B_out.values().double()
@@ -582,7 +647,7 @@ def _similarity_projection(net, node_type, weight, batch_size, similarity):
 
 
 @_higher_order()
-def cosine_similarity_projection(net, node_type, weight = "weight", batch_size = 2 ** 24):
+def cosine_similarity_projection(net, node_type, weight = "weight", batch_size = 2 ** 24, all_pairs = False):
    """
    Cosine similarity projection: two kept nodes :math:`a` and :math:`b` sharing at least one
    neighbor are connected with the cosine of the angle between their rows :math:`B_a` and
@@ -595,7 +660,7 @@ def cosine_similarity_projection(net, node_type, weight = "weight", batch_size =
    The numerator is :func:`simple_count_projection`. With unit weights (``weight = None``) this is
    the number of shared neighbors over :math:`\\sqrt{k_a k_b}` (Salton index). Weights are between
    0 and 1 for non-negative edge weights. Kept nodes sharing no neighbor (similarity 0) stay as
-   isolated nodes.
+   isolated nodes, unless ``all_pairs = True``.
 
    Vectors use the edge weights with parallel edges summed. In directed networks the weight of
    :math:`a \\to b` compares the out-vector of :math:`a` (weights of :math:`a \\to c`) with the
@@ -611,6 +676,8 @@ def cosine_similarity_projection(net, node_type, weight = "weight", batch_size =
       attribute.
    :param batch_size: Target number of paths of length two per batch (see the module
       description).
+   :param all_pairs: Connect every pair of kept nodes, also those sharing no neighbor (see the
+      module description); a warning is issued above ten million pairs.
    :return: The projection, a new unipartite :class:`~graphoskop.Network`, directed if ``net`` is,
       with the edge attribute ``"weight"``.
    :raises ValueError: If ``net`` is not bipartite, or has no node of type ``node_type``.
@@ -625,11 +692,11 @@ def cosine_similarity_projection(net, node_type, weight = "weight", batch_size =
       net = gsk.load_network("purchases.tsv", "nodes.tsv", bipartite = True)
       users = gsk.cosine_similarity_projection(net, "user", weight = "quantity")
    """
-   return _similarity_projection(net, node_type, weight, batch_size, lambda dot, sa, qa, sb, qb, m: _ratio(dot, torch.sqrt(qa * qb)))
+   return _similarity_projection(net, node_type, weight, batch_size, all_pairs, lambda dot, sa, qa, sb, qb, m: _ratio(dot, torch.sqrt(qa * qb)))
 
 
 @_higher_order()
-def pearson_correlation_projection(net, node_type, weight = "weight", batch_size = 2 ** 24):
+def pearson_correlation_projection(net, node_type, weight = "weight", batch_size = 2 ** 24, all_pairs = False):
    """
    Pearson correlation projection: two kept nodes :math:`a` and :math:`b` sharing at least one
    neighbor are connected with the Pearson correlation of their rows :math:`B_a` and :math:`B_b`
@@ -643,9 +710,10 @@ def pearson_correlation_projection(net, node_type, weight = "weight", batch_size
    with :math:`\\bar{B}_a = \\sum_c B_{ac} / m`. Weights are between -1 and 1: two nodes sharing
    a neighbor can still be negatively correlated, e.g. if each has many neighbors the other lacks.
    A node whose vector is constant (connected to every other node with the same weight) has zero
-   variance, and its correlations are 0. Kept nodes sharing no neighbor stay as isolated nodes,
-   even though their correlation is not 0 (it is negative): only pairs joined by a path of length
-   two are computed.
+   variance, and its correlations are 0. By default, kept nodes sharing no neighbor stay as
+   isolated nodes, even though their correlation is not 0 (it is negative, or 0 for a constant
+   vector): only pairs joined by a path of length two are computed. ``all_pairs = True`` connects
+   them too, with their correlation.
 
    Vectors use the edge weights with parallel edges summed. :math:`m` counts all the nodes of the
    other type in the network, isolated ones and other components included; in multilayer
@@ -662,6 +730,8 @@ def pearson_correlation_projection(net, node_type, weight = "weight", batch_size
       attribute.
    :param batch_size: Target number of paths of length two per batch (see the module
       description).
+   :param all_pairs: Connect every pair of kept nodes, also those sharing no neighbor (see the
+      module description); a warning is issued above ten million pairs.
    :return: The projection, a new unipartite :class:`~graphoskop.Network`, directed if ``net`` is,
       with the edge attribute ``"weight"``.
    :raises ValueError: If ``net`` is not bipartite, or has no node of type ``node_type``.
@@ -680,11 +750,11 @@ def pearson_correlation_projection(net, node_type, weight = "weight", batch_size
       va, vb = torch.clamp(qa - sa ** 2 / m, min = 0), torch.clamp(qb - sb ** 2 / m, min = 0)
       return _ratio(dot - sa * sb / m, torch.sqrt(va * vb))
 
-   return _similarity_projection(net, node_type, weight, batch_size, pearson)
+   return _similarity_projection(net, node_type, weight, batch_size, all_pairs, pearson)
 
 
 @_higher_order()
-def inverse_euclidean_projection(net, node_type, weight = "weight", batch_size = 2 ** 24):
+def inverse_euclidean_projection(net, node_type, weight = "weight", batch_size = 2 ** 24, all_pairs = False):
    """
    Inverse Euclidean distance projection: two kept nodes :math:`a` and :math:`b` sharing at least
    one neighbor are connected with
@@ -697,9 +767,10 @@ def inverse_euclidean_projection(net, node_type, weight = "weight", batch_size =
 
    the Euclidean distance between their rows of the biadjacency matrix. Adding 1 keeps the weight
    finite, between 0 and 1, with 1 for identical vectors. With unit weights (``weight = None``),
-   :math:`d_{ab}^2` is the number of neighbors of exactly one of the two nodes. Kept nodes sharing
-   no neighbor stay as isolated nodes, even though their similarity is not 0: only pairs joined
-   by a path of length two are computed.
+   :math:`d_{ab}^2` is the number of neighbors of exactly one of the two nodes. By default, kept
+   nodes sharing no neighbor stay as isolated nodes, even though their similarity is not 0: only
+   pairs joined by a path of length two are computed. ``all_pairs = True`` connects them too,
+   with :math:`1 / (1 + \\sqrt{\\sum_c B_{ac}^2 + \\sum_c B_{bc}^2})`.
 
    Vectors use the edge weights with parallel edges summed. In directed networks the weight of
    :math:`a \\to b` compares the out-vector of :math:`a` with the in-vector of :math:`b`, and the
@@ -714,6 +785,8 @@ def inverse_euclidean_projection(net, node_type, weight = "weight", batch_size =
       attribute.
    :param batch_size: Target number of paths of length two per batch (see the module
       description).
+   :param all_pairs: Connect every pair of kept nodes, also those sharing no neighbor (see the
+      module description); a warning is issued above ten million pairs.
    :return: The projection, a new unipartite :class:`~graphoskop.Network`, directed if ``net`` is,
       with the edge attribute ``"weight"``.
    :raises ValueError: If ``net`` is not bipartite, or has no node of type ``node_type``.
@@ -728,4 +801,4 @@ def inverse_euclidean_projection(net, node_type, weight = "weight", batch_size =
       net = gsk.load_network("purchases.tsv", "nodes.tsv", bipartite = True)
       users = gsk.inverse_euclidean_projection(net, "user", weight = "quantity")
    """
-   return _similarity_projection(net, node_type, weight, batch_size, lambda dot, sa, qa, sb, qb, m: 1 / (1 + torch.sqrt(torch.clamp(qa + qb - 2 * dot, min = 0))))
+   return _similarity_projection(net, node_type, weight, batch_size, all_pairs, lambda dot, sa, qa, sb, qb, m: 1 / (1 + torch.sqrt(torch.clamp(qa + qb - 2 * dot, min = 0))))

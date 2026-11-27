@@ -642,9 +642,9 @@ Error correction is for undirected networks (the library says so otherwise).
 **Resource allocation**, **Random walk**, **Cosine similarity**, **Pearson correlation** and
 **Inverse Euclidean**. Each opens its parameter dialog: the type of the nodes to keep (a menu of
 the two node types of the network), the weights (an edge attribute, or *unweighted*), and the
-parameters of the method (e.g. ``lambd`` of resource allocation, ``directed`` of random walks);
-the batches of paths (memory, not results) are left to the library. **Run** opens the projection
-in a new tab, e.g.
+parameters of the method (e.g. ``lambd`` of resource allocation, ``directed`` of random walks;
+under Advanced, ``all_pairs``, to connect also the nodes sharing no neighbor); the batches of paths
+(memory, not results) are left to the library. **Run** opens the projection in a new tab, e.g.
 
 .. code-block:: python
 

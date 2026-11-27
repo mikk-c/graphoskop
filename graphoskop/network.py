@@ -2269,6 +2269,29 @@ def _release_memory():
       pass
 
 
+def _node_order(s, t, n, types = None, layer = None):
+   """
+   Node order of :func:`_build`: weakly connected components sorted by size (ties in order of
+   their first node), then, within each component, nodes by type (bipartite networks), by layer
+   (multilayer networks) and by integer id. It does not depend on the order of the edges.
+
+   :param s: Source of each edge, integer ids from 0 to ``n - 1``.
+   :param t: Target of each edge.
+   :param n: Number of nodes.
+   :param types: Node type of each integer id, or ``None``.
+   :param layer: Layer of each integer id, or ``None``.
+   :return: Component of each integer id, and the node order (integer ids in network wide order).
+   """
+   adj = sp.coo_matrix((np.ones(len(s)), (s, t)), shape = (n, n))
+   labels_cc = connected_components(adj, directed = True, connection = "weak")[1]
+   del adj
+   sizes = np.bincount(labels_cc)
+   rank = np.empty_like(sizes)
+   rank[np.argsort(-sizes, kind = "stable")] = np.arange(len(sizes))
+   comp = rank[labels_cc]
+   return comp, np.lexsort(tuple(k for k in (layer, types, comp) if k is not None))
+
+
 def _build(s, t, names, ea, edge_attributes, node_table, node_attributes, directed, device, qualitative_table = None, qualitative_attributes = (), node_format = "wide", types = None, labels = None, ml = None, qualitative_edges = None):
    """
    Network from edges between integer node ids: split into weakly connected components, sorted
@@ -2301,18 +2324,9 @@ def _build(s, t, names, ea, edge_attributes, node_table, node_attributes, direct
    :return: The :class:`Network`.
    """
    n = len(names)
-
-   # components sorted by size, nodes ordered by component (then by type)
-   adj = sp.coo_matrix((np.ones(len(s)), (s, t)), shape = (n, n))
-   labels_cc = connected_components(adj, directed = True, connection = "weak")[1]
-   del adj
-   sizes = np.bincount(labels_cc)
-   rank = np.empty_like(sizes)
-   rank[np.argsort(-sizes, kind = "stable")] = np.arange(len(sizes))
-   comp = rank[labels_cc]
+   comp, perm = _node_order(s, t, n, types, None if ml is None else ml[0])
    counts = np.bincount(comp)
    starts = np.cumsum(counts) - counts
-   perm = np.lexsort(tuple(k for k in (None if ml is None else ml[0], types, comp) if k is not None))
    local = np.empty(n, dtype = np.int64)
    local[perm] = np.arange(n) - starts[comp[perm]]
    x = np.empty((n, 0), dtype = np.float32) if node_table is None else node_table(perm)

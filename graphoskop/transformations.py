@@ -10,6 +10,8 @@ set of nodes and the edges between them, :func:`ego_network` the neighbors of a 
 between them, :func:`to_strongly_connected` the edges within strongly connected components. :func:`add_nodes`, :func:`add_edges`, :func:`remove_nodes` and
 :func:`remove_edges` add or remove nodes and edges, one or many at once.
 :func:`flip_edge_direction` reverses some or all of the edges of a directed network.
+:func:`reorder_nodes` puts the nodes in a given order, for example that of another network with
+the same node ids.
 
 :func:`clique_promotion` makes a simplicial complex or a hypergraph from the cliques of a network,
 and :func:`~graphoskop.clique_expansion` goes back: the network of the nodes sharing a hyperedge or
@@ -31,7 +33,7 @@ import torch
 from torch_geometric.data import Data
 
 from ._policy import _higher_order
-from .network import BIPARTITE, LAYER, Network, _distinct, _edge_frame, _load, _release_memory, _take_edges, _to_long, _wide_rows
+from .network import BIPARTITE, LAYER, Network, _distinct, _edge_frame, _load, _node_codes, _node_order, _node_types, _positions, _release_memory, _subset, _take_edges, _to_long, _wide_rows
 from .multilayer import _flat_tables
 from .network_statistics import _strong_labels, connected_components_nodes
 from .signed import SIGN
@@ -951,6 +953,84 @@ def flip_edge_direction(net, edges = None):
    if edges is not None and not found.all():
       raise KeyError(f"no edge {pairs[np.argmin(found)]!r}")
    return _with_edges(net, out)
+
+
+@_higher_order()
+def reorder_nodes(net, order, sort_edges = False):
+   """
+   Network with its nodes in a given order, for example the order of another network with the
+   same node ids, so that the node vectors of the two (attributes, centralities, embeddings, rows
+   of their matrices) line up.
+
+   The network is rebuilt with the nodes in the order of ``order``: node attributes, node types
+   and edges follow their nodes, and the internal ids ``(component, index)`` change. Nodes not in
+   ``order`` come after those in it, in their current order. The network wide node order is
+   always grouped by component, components sorted by size (components of equal size in the
+   order of their first node), so ``order`` is followed within each component: the result has
+   exactly the node order of ``order`` when the network has one component, or when ``order``
+   already lists the nodes component by component (as ``numpy.concatenate(other.node_ids)`` does
+   for another network with the same components). Likewise, in bipartite networks, the nodes of
+   type 0 come first in each component, and in multilayer networks the copies are grouped by
+   layer within each component: an entity in ``order`` stands for all its copies, and ``order``
+   is followed within each layer.
+
+   By default edges keep their input order (that of :meth:`~graphoskop.Network.to_pandas_dataframes`).
+   With ``sort_edges = True`` they are sorted by the new positions of their source, then of their
+   target, so that two networks with the same nodes and edges, reordered alike, have identical
+   edge lists; in undirected networks, each edge is then stored from the earlier of its two
+   nodes to the later one. Parallel edges keep their relative order. Network attributes
+   (:attr:`~graphoskop.Network.network_attributes`) are not carried over.
+
+   :param net: A :class:`~graphoskop.Network`.
+   :param order: Iterable of nodes (input ids, internal ids ``(component, index)``, or entities in
+      multilayer networks), each at most once, for example ``numpy.concatenate(other.node_ids)``.
+   :param sort_edges: Sort the edges by their endpoints in the new order.
+   :return: The reordered network, a new :class:`~graphoskop.Network`.
+   :raises KeyError: If a node of ``order`` is not in the network.
+   :raises ValueError: If a node is given twice.
+
+   Example:
+
+   .. code-block:: python
+
+      import numpy as np
+      import graphoskop as gsk
+
+      net1 = gsk.load_network("before.tsv")
+      net2 = gsk.load_network("after.tsv")                 # same nodes, listed in another order
+      net2 = gsk.reorder_nodes(net2, np.concatenate(net1.node_ids))
+      net2 = gsk.reorder_nodes(net2, np.concatenate(net1.node_ids), sort_edges = True)
+      net2 = gsk.reorder_nodes(net2, ["B1", "B2", "B3"])  # first these, then the others
+   """
+   n = int(net.node_offsets[-1])
+   rank = np.full(n, n, dtype = np.int64)   # nodes not in order last, in their current order
+   for r, x in enumerate(_items(order)):
+      for c, i in net._nodes(x):
+         g = int(net.node_offsets[c]) + i
+         if rank[g] < n:
+            raise ValueError(f"node {x!r} is given twice")
+         rank[g] = r
+   if n == 0:
+      return _with_edges(net, [])
+   rows = np.argsort(rank, kind = "stable")
+   new = _positions(rows)
+   E = [net._input_edges(c) for c in range(len(net.components))]
+   s = np.concatenate([new[ei[0].cpu().numpy() + int(net.node_offsets[c])] for c, (ei, _) in enumerate(E)])
+   t = np.concatenate([new[ei[1].cpu().numpy() + int(net.node_offsets[c])] for c, (ei, _) in enumerate(E)])
+   ea = np.concatenate([X.cpu().numpy() for _, X in E]).astype(np.float32, copy = False)
+   del E
+   qe = net.qualitative_edge_attr if net.qualitative_edge_attributes else None
+   if sort_edges:   # positions in the network wide order the new network will have
+      types, codes = _node_types(net), _node_codes(net)
+      pos = _positions(_node_order(s, t, n, None if types is None else types[rows], None if codes is None else codes[0][rows])[1])
+      a, b = pos[s], pos[t]
+      if not net.directed:   # from the earlier node to the later one
+         swap = a > b
+         s, t, a, b = np.where(swap, t, s), np.where(swap, s, t), np.minimum(a, b), np.maximum(a, b)
+      e = np.lexsort((b, a))
+      s, t, ea = s[e], t[e], ea[e]
+      qe = None if qe is None else _take_edges(qe, e)
+   return _subset(net, s, t, ea, rows, qe)
 
 
 def _check_pair(net, other, bipartite = True):

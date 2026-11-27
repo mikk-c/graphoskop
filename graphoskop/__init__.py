@@ -30,8 +30,9 @@ and a node table ``nodes.tsv``::
 Networks are read from and written to the files of other programs, and converted to and from
 NetworkX, igraph and graph-tool (see :doc:`formats`). They are turned into other networks:
 undirected, without self loops or parallel edges, restricted to a component, a set of nodes or an
-ego network, with nodes and edges added or removed, collapsed into groups, combined with another
-network, or made into line graphs and complements (see :doc:`transformations`).
+ego network, with nodes and edges added or removed, with the nodes in a given order (e.g. that of
+another network), collapsed into groups, combined with another network, or made into line graphs
+and complements (see :doc:`transformations`).
 
 Multilayer networks are loaded with ``multilayer = True`` from an edge list with a ``layer``
 column; nodes are then copies ``(entity, layer)`` (see :doc:`multilayer`). Signed networks carry
@@ -66,9 +67,10 @@ loads and capacities are in :doc:`robustness`.
 Link prediction hides some edges of a network and scores the hidden pairs, and as many
 unconnected ones, from the rest of the network (see :doc:`link_prediction`).
 
-Bipartite networks are projected onto one of their node types (see :doc:`bipartite_projections`),
-and weighted networks reduced to their backbones, the edges stronger than expected (see
-:doc:`backboning`). Network error correction does both jobs of cleaning observed networks, finding
+Bipartite networks are projected onto one of their node types, connecting the nodes sharing
+neighbors or, optionally, all pairs of nodes (see :doc:`bipartite_projections`), and weighted
+networks reduced to their backbones, the edges stronger than expected (see :doc:`backboning`).
+Network error correction does both jobs of cleaning observed networks, finding
 spurious and missing edges, with the nested stochastic blockmodel (see :doc:`error_correction`).
 
 Assortativity measures how much nodes link to nodes with similar degrees or attributes (see
@@ -128,7 +130,7 @@ from .network import BIPARTITE, LAYER, Network, Hyperedge, Simplex, load_network
 from .formats import FORMATS, VISUAL_ATTRIBUTES, read_network, write_network, from_networkx, from_igraph, from_graph_tool, to_networkx, to_igraph, to_graph_tool
 from .higher_order import load_hypergraph, load_simplicial_complex, incidence_network, clique_expansion, generalized_degree, incidence_number, is_uniform, is_pure, is_pseudomanifold, hypergraph_walk_network, boundary_matrix, hodge_laplacian, simplicial_random_walk, betti_numbers, euler_characteristic, hodge_decomposition, simplicial_fourier_basis, simplicial_fourier_transform, inverse_simplicial_fourier_transform, set_hypergraph_route
 from .multilayer import layer_network, aggregate_network
-from .transformations import to_undirected, remove_isolates, largest_component, remove_self_loops, remove_parallel_edges, subgraph, ego_network, to_strongly_connected, add_nodes, add_edges, remove_nodes, remove_edges, flip_edge_direction, network_union, network_difference, network_intersection, quotient_network, network_condensation, clique_promotion, line_graph, complement
+from .transformations import to_undirected, remove_isolates, largest_component, remove_self_loops, remove_parallel_edges, subgraph, ego_network, to_strongly_connected, add_nodes, add_edges, remove_nodes, remove_edges, flip_edge_direction, reorder_nodes, network_union, network_difference, network_intersection, quotient_network, network_condensation, clique_promotion, line_graph, complement
 from .signed import SIGN, signed_network, signed_adjacency, structural_balance, signed_triangle_counts, signed_clustering, SIGNED_CLUSTERING
 from .utils import laplacian, laplacian_pinv, laplacian_solver, stationary_distribution, effective_resistance, hitting_time, fundamental_matrix
 from .shortest_paths import shortest_path, shortest_path_length, single_source_shortest_paths, single_source_shortest_path_lengths, all_pairs_shortest_paths, all_pairs_shortest_path_lengths, shortest_path_length_distribution, diameter
@@ -179,8 +181,8 @@ __all__ = ["BIPARTITE", "LAYER", "Network", "Hyperedge", "Simplex", "load_networ
            "inverse_simplicial_fourier_transform", "layer_network", "aggregate_network",
            "to_undirected", "remove_isolates", "largest_component", "remove_self_loops",
            "remove_parallel_edges", "subgraph", "ego_network", "to_strongly_connected", "add_nodes",
-           "add_edges", "remove_nodes", "remove_edges", "flip_edge_direction", "network_union",
-           "network_difference", "network_intersection", "quotient_network", "network_condensation",
+           "add_edges", "remove_nodes", "remove_edges", "flip_edge_direction", "reorder_nodes",
+           "network_union", "network_difference", "network_intersection", "quotient_network", "network_condensation",
            "clique_promotion", "line_graph", "complement", "SIGN", "signed_network", "signed_adjacency", "structural_balance",
            "signed_triangle_counts", "signed_clustering", "SIGNED_CLUSTERING", "laplacian", "laplacian_pinv", "laplacian_solver",
            "stationary_distribution", "effective_resistance", "hitting_time", "fundamental_matrix",

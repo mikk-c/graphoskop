@@ -31,7 +31,17 @@ Building a signed network
    signed.get_edge_attribute("sign")                       # +1 / -1, one entry per stored edge
 
 The result is an ordinary network, so every other function works on it; the sign is one more edge
-attribute, kept when saving and loading.
+attribute, kept when saving and loading. Laplacians, their pseudoinverses, effective resistances
+and Laplacian solvers take the signs into account with ``sign = "sign"``: opposing and repelling
+signed Laplacians of undirected networks, magnetic signed and sign-magnetic Laplacians of directed
+ones (see :doc:`laplacians`). So do the node vector functions built on them: generalized Euclidean
+distances, network correlation, variance and entropy (see :doc:`node_vector_analysis`):
+
+.. code-block:: python
+
+   L = gsk.laplacian(signed, sign = "sign")                    # opposing: singular iff balanced
+   R = gsk.effective_resistance(signed, sign = "sign")         # signed resistance distance
+   d = gsk.generalized_euclidean(signed, "x", "y", sign = "sign")
 
 .. autofunction:: graphoskop.signed_adjacency
 

@@ -933,7 +933,8 @@ def _sample(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, directed, sp, A, SP, 
          sgn = 1. if adding else -1.
          lr = 0.
          for s in range(p):
-            lr += sgn * d[s] * theta[s]
+            if d[s] != 0.:   # (infinite coefficients: statistics fixed at their extreme)
+               lr += sgn * d[s] * theta[s]
          if adding:   # proposal ratio of TNT
             lr += math.log((0.5 / (E + 1) + 0.5 / D) * D / (0.5 if E > 0 else 1.))
          else:
@@ -996,7 +997,8 @@ def _vsample(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, form, directed, sp, 
             _vdelta(K, off, ip, ipo, fp, fpo, vi, V, ci, C, mi, M, form, directed, Y[c], A[c], SP[c], dout[c], din[c], i, j, a, b, d)
             lr = _log_reference(b, ref, trials) - _log_reference(a, ref, trials) + math.log(w / w2)
             for s in range(p):
-               lr += d[s] * theta[s]
+               if d[s] != 0.:
+                  lr += d[s] * theta[s]
             E2 = E + (b > 0) - (a > 0)
             fwd = (0.5 / E if a > 0 else 0.) + (0.5 if E > 0 else 1.) / D
             rev = (0.5 / E2 if b > 0 else 0.) + (0.5 if E2 > 0 else 1.) / D
@@ -1051,6 +1053,61 @@ def _change_rows(model, d):
    return u[:, :-1], u[:, -1], w.astype(np.float64)
 
 
+def _extremes_binary(X, y, w, candidates):
+   """
+   Statistics at their smallest or largest attainable value (binary ERGMs): a dyad independent
+   statistic whose change statistic is positive on no absent dyad and negative on no present one
+   (smallest: the reverse) is at its extreme, its coefficient infinite; the dyads it constrains
+   (nonzero change statistic) are left out, and the check repeated on the others.
+
+   :param X: Distinct rows of change statistics, ``y`` their tie values, ``w`` their counts.
+   :param candidates: Boolean mask of the statistics to check (dyad independent ones).
+   :return: ``(fixed, keep)``: dictionary statistic -> -1 (smallest) or 1 (largest), and the
+      boolean mask of the rows left.
+   """
+   fixed, keep = {}, w > 0
+   while True:
+      found = False
+      for k in np.nonzero(candidates)[0]:
+         x = X[keep, k]
+         if k in fixed or not x.any():
+            continue
+         t = y[keep] == 1
+         lo = not ((x > 0) & t).any() and not ((x < 0) & ~t).any()
+         hi = not ((x < 0) & t).any() and not ((x > 0) & ~t).any()
+         if lo or hi:
+            fixed[k] = -1 if lo else 1
+            keep &= X[:, k] == 0
+            found = True
+      if not found:
+         return fixed, keep
+
+
+def _recession(A):
+   """
+   Direction of recession of an exponential family likelihood, if any: :math:`\\delta \\neq 0` with
+   :math:`\\delta^T a \\geq 0` for every row :math:`a` of ``A`` (observed minus alternative change
+   statistics of a dyad), at least one strictly. The likelihood then grows without bound along
+   :math:`\\delta` and the maximum (pseudo-)likelihood estimate does not exist (separation; Geyer,
+   2009). Found by linear programming (maximize :math:`\\sum_a \\delta^T a`, :math:`\\delta \\in
+   [-1, 1]^p`), on columns scaled to unit maximum.
+
+   :return: :math:`\\delta` (zeros for negligible entries), or ``None``.
+   """
+   from scipy.optimize import linprog
+   if A.shape[0] == 0 or A.shape[1] == 0:
+      return None
+   scale = np.abs(A).max(0)
+   scale[scale == 0] = 1.
+   B = A / scale
+   res = linprog(-B.sum(0), A_ub = -B, b_ub = np.zeros(len(B)), bounds = (-1, 1), method = "highs")
+   if res.status != 0 or -res.fun < 1e-7 * len(B):
+      return None
+   delta = res.x / scale
+   delta[np.abs(res.x) < 1e-6] = 0.
+   return delta if delta.any() else None
+
+
 def _logistic(X, y, w, ridge = 0., iterations = 100):
    """
    Weighted logistic regression without intercept, by Newton's method (iteratively reweighted
@@ -1061,17 +1118,17 @@ def _logistic(X, y, w, ridge = 0., iterations = 100):
    theta = np.zeros(X.shape[1])
    eye = np.eye(X.shape[1])
    for _ in range(iterations):
-      p = 1 / (1 + np.exp(-X @ theta))
+      p = np.exp(-np.logaddexp(0, -(X @ theta)))   # 1 / (1 + e^{-x}), without overflow
       H = (X * (w * p * (1 - p))[:, None]).T @ X + ridge * eye
       step = np.linalg.lstsq(H, X.T @ (w * (y - p)) - ridge * theta, rcond = None)[0]
       theta = theta + step
       if np.abs(step).max() < 1e-10:
          break
    eta = X @ theta
-   p = 1 / (1 + np.exp(-eta))
+   p = np.exp(-np.logaddexp(0, -eta))
    H = (X * (w * p * (1 - p))[:, None]).T @ X
    ll = float((w * (y * eta - np.logaddexp(0, eta))).sum())
-   return theta, np.linalg.pinv(H, hermitian = True), ll, H
+   return theta, np.linalg.pinv(H, hermitian = True) if H.size else H, ll, H
 
 
 #: Largest count the samplers of count ERGMs propose (a model reaching it is not normalizable).
@@ -1159,8 +1216,77 @@ class _CountRows:
       pairs, self.weight = np.unique(np.column_stack([inv.ravel(), d.Y[I, J]]), axis = 0, return_counts = True)
       self.row, self.value = pairs[:, 0], pairs[:, 1]
       top = int(self.value.max()) if len(self.value) else 0
-      self.V = self.trials if self.ref == 2 else max(2 * top, top + 20)
+      K, fp, fpo = model.packed[0], model.packed[4], model.packed[5]
+      bounds = [abs(b) for t in np.nonzero(K == INTERVAL)[0] for b in fp[fpo[t]:fpo[t + 1]] if np.isfinite(b)]
+      self.V = self.trials if self.ref == 2 else max(2 * top, top + 20, int(max(bounds, default = 0)) + 2)
       self.groups = [np.nonzero(self.yji == y)[0] for y in np.unique(self.yji)]
+      self.fixed = {}   # statistics at their extreme: -1 smallest, 1 largest attainable value
+
+   def _allowed(self, rows, F):
+      """
+      Counts each dyad of ``rows`` can still take: those keeping every statistic of ``self.fixed``
+      at its extreme (all of them if none), ``F`` the functions of the counts of all statistics.
+      """
+      ok = np.ones((len(rows), F.shape[0]), dtype = bool)
+      for k, sign in self.fixed.items():
+         D = self.X[rows, k][:, None] * F[None, :, k]
+         ext = np.where(ok, D, np.inf).min(1) if sign < 0 else np.where(ok, D, -np.inf).max(1)
+         ok &= D == ext[:, None]
+      return ok
+
+   def extremes(self, candidates):
+      """
+      Find the statistics at their smallest or largest attainable value (see :func:`ergm`) among
+      ``candidates`` (boolean mask: dyad independent statistics), repeating the check on the dyads
+      the ones found leave free, and keep them in ``self.fixed``.
+
+      :return: ``self.fixed``.
+      """
+      v = np.arange(self.V + 1)
+      local = np.empty(len(self.X), dtype = np.int64)
+      while True:
+         found = False
+         for k in np.nonzero(candidates)[0]:
+            if k in self.fixed:
+               continue
+            lo = hi = True
+            varying = False
+            for rows in self.groups:
+               F = _column_values(self.model, v, self.yji[rows[0]])
+               ok = self._allowed(rows, F)
+               D = self.X[rows, k][:, None] * F[None, :, k]
+               mn, mx = np.where(ok, D, np.inf).min(1), np.where(ok, D, -np.inf).max(1)
+               local[rows] = np.arange(len(rows))
+               pairs = np.isin(self.row, rows)
+               r, obs = local[self.row[pairs]], D[local[self.row[pairs]], self.value[pairs]]
+               lo &= bool((obs == mn[r]).all())
+               hi &= bool((obs == mx[r]).all())
+               varying |= bool((mx > mn).any())
+            if varying and (lo or hi):
+               self.fixed[k] = -1 if lo else 1
+               found = True
+         if not found:
+            return self.fixed
+
+   def alternatives(self, cols, limit = 2 * 10 ** 7):
+      """
+      Observed minus alternative statistics of every dyad and every other count it can take, over
+      the statistics ``cols`` (rows for :func:`_recession`), or ``None`` beyond ``limit`` numbers.
+      """
+      v = np.arange(self.V + 1)
+      if len(self.row) * len(v) * len(cols) > limit:
+         return None
+      local, out = np.empty(len(self.X), dtype = np.int64), []
+      for rows in self.groups:
+         F = _column_values(self.model, v, self.yji[rows[0]])
+         ok = self._allowed(rows, F)
+         local[rows] = np.arange(len(rows))
+         pairs = np.isin(self.row, rows)
+         r, obs = self.row[pairs], self.value[pairs]
+         Fc = F[:, cols]
+         A = self.X[r][:, cols][:, None, :] * (Fc[obs][:, None, :] - Fc[None, :, :])
+         out.append(A[ok[local[r]] & (v[None, :] != obs[:, None])])
+      return np.concatenate(out)
 
    def evaluate(self, theta, cols):
       """
@@ -1175,12 +1301,15 @@ class _CountRows:
       p = len(cols)
       ll, grad, H, tail = 0., np.zeros(p), np.zeros((p, p)), 0.
       for rows in self.groups:
-         F = _column_values(self.model, v, self.yji[rows[0]])[:, cols]
+         F = _column_values(self.model, v, self.yji[rows[0]])
+         ok = self._allowed(rows, F)
+         F = F[:, cols]
          X, Ng, ng = self.X[rows][:, cols], N[rows], n[rows]
          eta = (X * theta) @ F.T + logh
-         top = eta.max(1, keepdims = True)
-         lz = (top + np.log(np.exp(eta - top).sum(1, keepdims = True)))[:, 0]
-         P = np.exp(eta - lz[:, None])
+         masked = np.where(ok, eta, -np.inf)   # counts excluded by statistics at their extreme
+         top = masked.max(1, keepdims = True)
+         lz = (top + np.log(np.exp(masked - top).sum(1, keepdims = True)))[:, 0]
+         P = np.exp(masked - lz[:, None])
          ll += float((Ng * eta).sum() - (ng * lz).sum())
          mean = X * (P @ F)
          grad += (X * (Ng @ F)).sum(0) - (ng[:, None] * mean).sum(0)
@@ -1349,20 +1478,27 @@ def _covariances(S, unit):
    return I, U.T @ U
 
 
-def _mcmle(chain, theta, observed, null, burnin, interval, size, max_iterations, tolerance):
+def _mcmle(chain, theta, observed, null, burnin, interval, size, max_iterations, tolerance, free = None):
    """
    Monte Carlo maximum likelihood (see :func:`ergm`): Hummel steps from ``theta`` with the chains
    ``chain`` until the observed statistics are within ``tolerance`` of the sampled ones, then a last
    sample at the estimate.
 
    :param null: Coefficients the estimate moves halfway back to when the sample cannot move it.
-   :return: ``(theta, iterations, converged, last sample, information, Monte Carlo covariance)``.
+   :param free: Boolean mask of the statistics estimated (default all); the others keep their
+      (infinite) coefficients.
+   :return: ``(theta, iterations, converged, last sample, information, Monte Carlo covariance)``,
+      information and covariance over the free statistics.
    """
-   B, p = chain.B, len(theta)
+   theta = np.asarray(theta, dtype = np.float64).copy()
+   free = np.ones(len(theta), dtype = bool) if free is None else free
+   observed = observed[free]
+   B, p = chain.B, int(free.sum())
    unit = lambda: np.repeat(np.arange(B) * 16, size) + np.tile(np.arange(size) * min(16, size) // size, B)   # batch means: 16 batches per chain
    converged, it, stuck = False, 0, 0
    for it in range(1, max_iterations + 1):
       S, _ = chain.sample(theta, burnin, interval, size)
+      S = S[:, free]
       mean = S.mean(0)
       C, M = _covariances(S, unit())
       diff = mean - observed
@@ -1378,16 +1514,16 @@ def _mcmle(chain, theta, observed, null, burnin, interval, size, max_iterations,
          gamma = lo
       stuck = stuck + 1 if gamma < 0.01 else 0
       if stuck >= 2:   # the sample cannot move the estimate (e.g. frozen chains): halfway back to the null model
-         theta, stuck = (theta + null) / 2, 0
+         theta[free], stuck = (theta[free] + null[free]) / 2, 0
          continue
-      theta = theta + _mcmle_step(S, mean + gamma * (observed - mean))
+      theta[free] = theta[free] + _mcmle_step(S, mean + gamma * (observed - mean))
       if gamma == 1 and distance < max(tolerance, 2 * math.sqrt(p / S.shape[0]), 2 * noise):
          converged = True
          break
    if not converged:
       warnings.warn(f"MCMC MLE did not converge in {max_iterations} iterations: the estimates may be unreliable (raise max_iterations, burnin or samplesize)")
    S, _ = chain.sample(theta, burnin, interval, size)   # final sample, for the standard errors
-   I, V = _covariances(S, unit())
+   I, V = _covariances(S[:, free], unit())
    return theta, it, converged, S, I, V
 
 
@@ -1395,8 +1531,10 @@ class ERGMFit:
    """
    A fitted exponential random graph model, as returned by :func:`ergm`.
 
-   :ivar coef: :class:`pandas.Series` of estimated coefficients, by statistic.
-   :ivar stderr: :class:`pandas.Series` of standard errors (including the Monte Carlo error).
+   :ivar coef: :class:`pandas.Series` of estimated coefficients, by statistic (``-inf`` or ``inf``
+      for statistics at their smallest or largest attainable value, see :func:`ergm`).
+   :ivar stderr: :class:`pandas.Series` of standard errors (including the Monte Carlo error; NaN for
+      infinite coefficients).
    :ivar summary: :class:`pandas.DataFrame` with columns ``Estimate``, ``Std. Error``,
       ``MCMC %`` (share of the variance of the estimate due to the Monte Carlo sample), ``z value``
       and ``Pr(>|z|)``, as R's ``summary()``.
@@ -1409,7 +1547,7 @@ class ERGMFit:
       or ``None``.
    :ivar loglik: Log-likelihood (dyad independent models; pseudo-likelihood for the MPLE of
       dependent ones), or ``None``.
-   :ivar aic: Akaike information criterion, from ``loglik``, or ``None``.
+   :ivar aic: Akaike information criterion, from ``loglik`` and the finite coefficients, or ``None``.
    :ivar bic: Bayesian information criterion, with the number of dyads as sample size, or ``None``.
    :ivar response: Edge attribute of the counts (count ERGMs), or ``None``.
    :ivar reference: Reference measure of a count ERGM, as given, or ``None``.
@@ -1419,15 +1557,19 @@ class ERGMFit:
       from scipy.stats import norm
       self.coef = pd.Series(coef, index = names)
       total = cov + mcmc
-      self.stderr = pd.Series(np.sqrt(np.maximum(np.diag(total), 0)), index = names)
+      finite = np.isfinite(np.asarray(coef, dtype = np.float64))   # infinite: statistic at its extreme
+      se = np.where(finite, np.sqrt(np.maximum(np.diag(total), 0)), np.nan)
+      self.stderr = pd.Series(se, index = names)
       z = self.coef / self.stderr
-      share = np.round(100 * np.diag(mcmc) / np.maximum(np.diag(total), 1e-300)).astype(int) if mcmc.any() else 0
+      share = pd.array(np.where(finite, np.round(100 * np.diag(mcmc) / np.maximum(np.diag(total), 1e-300)), 0) if np.nan_to_num(mcmc).any() else np.zeros(len(names)), dtype = "Int64")
+      share[~finite] = pd.NA
       self.summary = pd.DataFrame({"Estimate": self.coef, "Std. Error": self.stderr, "MCMC %": share, "z value": z, "Pr(>|z|)": 2 * norm.sf(np.abs(z))})
       self.covariance = pd.DataFrame(total, index = names, columns = names)
       self.observed, self.mple, self.method = observed, mple, method
       self.iterations, self.converged, self.samples, self.loglik = iterations, converged, samples, loglik
-      self.aic = None if loglik is None else -2 * loglik + 2 * len(names)
-      self.bic = None if loglik is None else -2 * loglik + math.log(dyads) * len(names)
+      k = int(finite.sum())   # parameters estimated (as R, which fixes the infinite ones as offsets)
+      self.aic = None if loglik is None else -2 * loglik + 2 * k
+      self.bic = None if loglik is None else -2 * loglik + math.log(dyads) * k
 
    def _keep(self, net, model, X, y, w, response = None, reference = None):
       """Keep the network, the model and the change statistic rows, for simulation and fit measures."""
@@ -1668,10 +1810,22 @@ def ergm(net, formula, method = "mcmc", covariates = None, samplesize = 1024, bu
    estimate from the MLE in standard errors; at least twice its Monte Carlo noise,
    :math:`2 \\sqrt{p / samplesize}` for independent samples, more when consecutive samples are
    correlated, from batch means); a last sample at the estimate gives the standard errors.
-   When the MPLE is infinite or very large (separation), the chains start from a ridge penalized
-   MPLE; if the sample cannot move the estimate for two iterations, the coefficients go halfway
-   back to a density only model. A model that only produces empty or complete networks
-   (degenerate) triggers a warning.
+   If the sample cannot move the estimate for two iterations, the coefficients go halfway back to a
+   density only model. A model that only produces empty or complete networks (degenerate)
+   triggers a warning.
+
+   **Infinite estimates.** A dyad independent statistic whose observed value is the smallest
+   (largest) it can take, e.g. an ``edgecov`` of a covariate that is positive only on pairs of
+   nodes not joined, has a coefficient of ``-inf`` (``inf``), as in R: its standard error,
+   :math:`z` and p-value are NaN, and a warning names it. The dyads it constrains keep their
+   observed values (in MCMC, moves changing the statistic are rejected), the other coefficients are
+   estimated given them, and the check is repeated on the dyads left. ``aic`` and ``bic`` count
+   only the finite coefficients. Beyond single statistics, the (pseudo-)likelihood may grow without
+   bound along a combination of statistics (separation); this is found exactly, by linear
+   programming on the change statistics, and warned about, naming the statistics involved: their
+   estimates are then not meaningful (dyad independent models and MPLE), or, for the MCMC MLE, the
+   chains start from a ridge penalized MPLE. Large coefficients alone raise no warning: a
+   coefficient can be large and finite (e.g. a covariate measured in small units).
 
    Terms (as in R; ``attr`` is a node attribute name, numeric or qualitative, missing values
    matching nothing):
@@ -1800,52 +1954,70 @@ def ergm(net, formula, method = "mcmc", covariates = None, samplesize = 1024, bu
    if model.valued:
       observed = model.vstat(d.Y)
       rows = _CountRows(model, d, ref)
-      theta, cov, ll, H = rows.fit()
+      fixed = rows.extremes(model.col_independent)
+      free = np.array([k not in fixed for k in range(p)])
+      theta, cov, ll, H = rows.fit(cols = np.nonzero(free)[0])
       X = y = w = None
+      A = rows.alternatives(np.nonzero(free)[0])
    else:
       observed = model.stat(d.A)
       X, y, w = _change_rows(model, d)
-      theta, cov, ll, H = _logistic(X, y, w)
+      fixed, kept = _extremes_binary(X, y, w, model.col_independent)
+      free = np.array([k not in fixed for k in range(p)])
+      Xf, yf, wf = X[kept][:, free], y[kept], w[kept]
+      tf, cf, ll, Hf = _logistic(Xf, yf, wf)
+      theta, cov, H = np.zeros(p), np.zeros((p, p)), np.zeros((p, p))
+      theta[free], cov[np.ix_(free, free)], H[np.ix_(free, free)] = tf, cf, Hf
+      A = (2 * yf - 1)[:, None] * Xf
+   for side, sign in (("smallest", -1), ("largest", 1)):
+      at = [names[k] for k, s_ in fixed.items() if s_ == sign]
+      if at:
+         warnings.warn(f"observed statistics at their {side} attainable values: {', '.join(at)}; their coefficients are {'-' if sign < 0 else '+'}Inf (no standard error), the others estimated given them")
+   for k, sign in fixed.items():   # infinite coefficients, undefined variances
+      theta[k] = sign * np.inf
+      cov[k, :] = cov[:, k] = np.nan
    mple = pd.Series(theta, index = names)
-   if np.linalg.matrix_rank(H, hermitian = True) < p:
+   delta = _recession(A) if A is not None else None   # the (pseudo-)likelihood grows without bound
+   if delta is None and np.linalg.matrix_rank(H[np.ix_(free, free)], hermitian = True) < free.sum():   # (separation also makes it singular)
       warnings.warn("some statistics are linearly dependent (e.g. nodefactor with nodemix of the same attribute): their coefficients are not identifiable")
-   extreme = not np.isfinite(theta).all() or np.abs(theta).max() > 10
-   if extreme:
-      warnings.warn("the MPLE has very large coefficients: the observed statistics may be at their extreme (infinite estimates)")
+   if delta is not None:
+      involved = ", ".join(n for n, x in zip(np.array(names)[free], delta) if x != 0)
+      warnings.warn(f"the {'MLE' if model.independent else 'MPLE'} does not exist: the observed statistics are at the boundary of the attainable ones along a combination of {involved} (separation): " +
+                    ("these estimates and their standard errors are not meaningful" if model.independent or method == "mple" else "the MCMC MLE starts from a ridge penalized MPLE"))
    obs = pd.Series(observed, index = names)
    keep = lambda fit: fit._keep(net, model, X, y, w, response, reference if response is not None else None)
    if method == "mple" or model.independent:
       return keep(ERGMFit(names, theta, cov, np.zeros((p, p)), obs, mple, "MLE" if model.independent else "MPLE", 0, True, None, ll, d.dyads))
 
-   # Monte Carlo maximum likelihood
+   # Monte Carlo maximum likelihood, of the coefficients not fixed at infinity
    B = chains or numba.get_num_threads()
    size = math.ceil(samplesize / B)
    chain = _Chains(model, B, seed, ref)
-   if extreme:   # start from a ridge penalized MPLE, which is finite
+   if delta is not None:   # start from a ridge penalized MPLE, which is finite
       if model.valued:
-         scale = float(np.diag(rows.evaluate(np.zeros(p), np.arange(p))[2]).mean())
-         fit = lambda r: rows.fit(ridge = r * scale)[0]
+         cols = np.nonzero(free)[0]
+         scale = float(np.diag(rows.evaluate(np.zeros(len(cols)), cols)[2]).mean())
+         theta[free] = rows.fit(ridge = 1e-2 * scale, cols = cols)[0][free]
       else:
-         scale = float(((X ** 2) * w[:, None]).sum(0).mean()) / 4   # typical curvature of the log-likelihood
-         fit = lambda r: _logistic(X, y, w, r * scale)[0]
-      for r in (1e-3, 1e-2, 1e-1, 1., 10.):
-         theta = fit(r)
-         if np.abs(theta).max() <= 10:
-            break
+         scale = float(((Xf ** 2) * wf[:, None]).sum(0).mean()) / 4   # typical curvature of the log-likelihood
+         theta[free] = _logistic(Xf, yf, wf, 1e-2 * scale)[0]
+   null = np.where(free, 0., theta)
    if model.valued:   # null model: the dyad independent terms alone
-      null = rows.fit(cols = np.nonzero(model.col_independent)[0])[0] if model.col_independent.any() else np.zeros(p)
-   else:   # density only
-      null = np.zeros(p)
-      if "edges" in names:
-         m = observed[names.index("edges")]
-         null[names.index("edges")] = math.log(max(m, 0.5) / max(d.dyads - m, 0.5))
-   theta, it, converged, S, I, V = _mcmle(chain, theta, observed, null, burnin, interval, size, max_iterations, tolerance)
+      ind = model.col_independent & free
+      if ind.any():
+         null[ind] = rows.fit(cols = np.nonzero(ind)[0])[0][ind]
+   elif "edges" in names and free[names.index("edges")]:   # density only
+      m = observed[names.index("edges")]
+      null[names.index("edges")] = math.log(max(m, 0.5) / max(d.dyads - m, 0.5))
+   theta, it, converged, S, I, V = _mcmle(chain, theta, observed, null, burnin, interval, size, max_iterations, tolerance, free)
    if model.valued and chain.top.max() >= _COUNT_CAP:
       warnings.warn(f"the sampled counts reached {_COUNT_CAP}: the model looks degenerate (not normalizable)")
    elif ((chain.count == 0) | ((chain.count == d.dyads) & (not model.valued))).mean() > 0.5:
       warnings.warn("the model looks degenerate: most sampled networks are empty" + ("" if model.valued else " or complete"))
+   cov, mcmc = np.full((p, p), np.nan), np.full((p, p), np.nan)
    Iinv = _pinv(I)
-   return keep(ERGMFit(names, theta, Iinv, Iinv @ V @ Iinv, obs, mple, "MCMC MLE", it, converged, pd.DataFrame(S, columns = names), None, d.dyads))
+   cov[np.ix_(free, free)], mcmc[np.ix_(free, free)] = Iinv, Iinv @ V @ Iinv
+   return keep(ERGMFit(names, theta, cov, mcmc, obs, mple, "MCMC MLE", it, converged, pd.DataFrame(S, columns = names), None, d.dyads))
 
 
 @_higher_order()

@@ -14,6 +14,17 @@ the network of the random walk of Zhou et al. on a hypergraph (``weight`` naming
 attribute), or the 1-skeleton of a complex, as the Laplacians do (see :doc:`laplacians`). Signals
 on the edges, triangles and higher simplices of a complex have their own Hodge decomposition and
 Fourier transform (see :ref:`topological-signals`).
+
+In signed networks (see :doc:`signed`), the functions based on the Laplacian pseudoinverse
+(generalized Euclidean distances, network correlation, variance and entropy) take ``sign`` and
+``kind`` as :func:`~graphoskop.laplacian` and use the signed Laplacians. With the default
+opposing Laplacian (magnetic signed, if directed), a vector is smooth across a positive edge when
+its two values are close and across a negative edge when they are opposite, so opposite values on
+the two ends of a negative edge add little to a generalized Euclidean distance; network
+correlation, variance and entropy use the effective resistances of the same Laplacian (see
+:func:`~graphoskop.effective_resistance`). The ``"repelling"`` Laplacian is indefinite:
+generalized Euclidean distances are NaN where its quadratic form is negative, and the other
+functions refuse it, as its effective resistances can be negative.
 """
 
 import numpy as np
@@ -22,12 +33,18 @@ import torch
 from ._policy import _higher_order
 from ._views import _incidence, _walk_view
 from .network import _quiet_sparse
-from .utils import _vector, effective_resistance, laplacian, laplacian_pinv, laplacian_solver
+from .utils import _kind, _signed_view, _vector, effective_resistance, laplacian, laplacian_pinv, laplacian_solver
 
 
 _BLOCK_ELEMENTS = 2 ** 23   # entries of each n by b (or k by b) block handled at once by the pairwise functions
 
 _DENSE = 2000   # largest component whose Fourier basis is always computed densely
+
+
+def _psd(net, kind, sign):
+   """Whether the Laplacian of ``kind`` (and ``sign``) is positive semidefinite (not ``"out"`` on directed networks, nor ``"repelling"``)."""
+   kind = _kind(net, kind, sign is not None)
+   return not (net.directed and kind == "out") and kind != "repelling"
 
 
 class _Attributes:
@@ -170,7 +187,7 @@ def _pairwise(attrs, apply, finish, output_device, output_dtype):
 
 
 @_higher_order(hypergraph = True, simplicial = True)
-def generalized_euclidean(net, a, b = None, component = 0, lpinv = None, sparse = False, weight = None, kind = "chung", q = 0.25, alpha = 0.05):
+def generalized_euclidean(net, a, b = None, component = 0, lpinv = None, sparse = False, weight = None, kind = None, q = 0.25, alpha = 0.05, sign = None):
    """
    Generalized Euclidean distance :math:`\\sqrt{(a - b)^H L^+ (a - b)}` between two node vectors,
    or norm :math:`\\sqrt{a^H L^+ a}` of a single one, with :math:`L^+` the pseudoinverse of the
@@ -181,8 +198,9 @@ def generalized_euclidean(net, a, b = None, component = 0, lpinv = None, sparse 
    :func:`~graphoskop.laplacian_solver`). If ``lpinv`` is ``None`` it is computed,
    densely or, if ``sparse``, as a solver. Pass ``lpinv`` to reuse it across calls.
 
-   For Hermitian Laplacians (undirected, ``"magnetic"``, ``"chung"``) the quadratic form is non
-   negative. The ``"out"`` Laplacian is not symmetric, so the quadratic form can be negative, and
+   For positive semidefinite Laplacians (undirected, ``"magnetic"``, ``"sign_magnetic"``,
+   ``"opposing"``, ``"chung"``) the quadratic form is non negative. The ``"out"`` Laplacian is not
+   symmetric and the ``"repelling"`` one is indefinite, so the quadratic form can be negative, and
    the result is then NaN. Missing attribute values propagate as NaN.
 
    :param net: A :class:`~graphoskop.Network`.
@@ -194,10 +212,14 @@ def generalized_euclidean(net, a, b = None, component = 0, lpinv = None, sparse 
    :param lpinv: Cached pseudoinverse or solver, or ``None``.
    :param sparse: Compute a solver instead of the dense pseudoinverse when ``lpinv`` is ``None``.
    :param weight: Name of the edge attribute used as edge weight, or ``None`` for unit weights.
-   :param kind: Laplacian of directed networks: ``"chung"`` (the default), ``"magnetic"`` or
-      ``"out"``.
+   :param kind: Laplacian kind (see :func:`~graphoskop.laplacian`): ``"chung"`` (the default
+      without signs), ``"magnetic"`` (the default with signs), ``"sign_magnetic"`` or ``"out"`` for
+      directed networks; ``"opposing"`` (the default) or ``"repelling"`` for undirected signed ones.
+      ``None`` picks the default.
    :param q: Charge of the magnetic Laplacian.
    :param alpha: Teleportation probability of the Chung Laplacian.
+   :param sign: Edge attribute holding the sign of every edge, for the signed Laplacians of
+      :func:`~graphoskop.laplacian`, or ``None``.
    :return: Distance, or list of distances if ``component`` is ``None``.
 
    Example:
@@ -212,17 +234,18 @@ def generalized_euclidean(net, a, b = None, component = 0, lpinv = None, sparse 
       lp = gsk.laplacian_pinv(net)
       d = gsk.generalized_euclidean(net, x, y, lpinv = lp)      # vectors, cached pseudoinverse
       ds = gsk.generalized_euclidean(net, "age", component = None)
+      d = gsk.generalized_euclidean(signed, "age", "height", sign = "sign")   # signed network
    """
    if not ((callable(lpinv) or (sparse and lpinv is None)) and _incidence(net, weight)):   # a solver on the incidence matrix needs no walk network
-      net, weight = _walk_view(net, weight)
+      net, weight = _signed_view(net, weight, sign)
    if component is None:
       pick = lambda x, c: x[c] if isinstance(x, list) else x
-      return [generalized_euclidean(net, pick(a, c), pick(b, c), c, pick(lpinv, c), sparse, weight, kind, q, alpha) for c in range(len(net.components))]
+      return [generalized_euclidean(net, pick(a, c), pick(b, c), c, pick(lpinv, c), sparse, weight, kind, q, alpha, sign) for c in range(len(net.components))]
    d = _vector(net, component, a)
    if b is not None:
       d = d - _vector(net, component, b)
    if lpinv is None:
-      lpinv = (laplacian_solver if sparse else laplacian_pinv)(net, component, weight, kind, q, alpha)
+      lpinv = (laplacian_solver if sparse else laplacian_pinv)(net, component, weight, kind, q, alpha, sign = sign)
    if callable(lpinv):
       x = lpinv(d)
       d = d.to(x.dtype)
@@ -230,13 +253,13 @@ def generalized_euclidean(net, a, b = None, component = 0, lpinv = None, sparse 
       d = d.to(lpinv.dtype)
       x = lpinv @ d
    v = (d.conj() @ x).real
-   if not net.directed or kind != "out":
+   if _psd(net, kind, sign):
       v = v.clamp(min = 0)
    return float(v.sqrt())
 
 
 @_higher_order(hypergraph = True, simplicial = True)
-def pairwise_generalized_euclidean(net, component = 0, lpinv = None, sparse = None, weight = None, kind = "chung", q = 0.25, alpha = 0.05, output_device = None, output_dtype = torch.float64, attributes = None):
+def pairwise_generalized_euclidean(net, component = 0, lpinv = None, sparse = None, weight = None, kind = None, q = 0.25, alpha = 0.05, output_device = None, output_dtype = torch.float64, attributes = None, sign = None):
    """
    Generalized Euclidean distances between all pairs of node attributes.
 
@@ -259,8 +282,10 @@ def pairwise_generalized_euclidean(net, component = 0, lpinv = None, sparse = No
    :param sparse: Laplacian solver (``True`` or ``None``) or dense pseudoinverse (``False``) when
       ``lpinv`` is ``None``.
    :param weight: Name of the edge attribute used as edge weight, or ``None`` for unit weights.
-   :param kind: Laplacian of directed networks: ``"chung"`` (the default), ``"magnetic"`` or
-      ``"out"``.
+   :param kind: Laplacian kind (see :func:`~graphoskop.laplacian`): ``"chung"`` (the default
+      without signs), ``"magnetic"`` (the default with signs), ``"sign_magnetic"`` or ``"out"`` for
+      directed networks; ``"opposing"`` (the default) or ``"repelling"`` for undirected signed ones.
+      ``None`` picks the default.
    :param q: Charge of the magnetic Laplacian.
    :param alpha: Teleportation probability of the Chung Laplacian.
    :param output_device: Device of the result, ``None`` for the device of the component. With
@@ -272,10 +297,13 @@ def pairwise_generalized_euclidean(net, component = 0, lpinv = None, sparse = No
       itself stays in double precision.
    :param attributes: The numeric node attributes compared (names or positions in
       ``net.node_attributes``), or ``None`` for all of them.
+   :param sign: Edge attribute holding the sign of every edge, for the signed Laplacians of
+      :func:`~graphoskop.laplacian`, or ``None``.
    :return: ``k`` by ``k`` tensor, rows and columns ordered as ``net.node_attributes`` (or as
       ``attributes``), or
       a list of them if ``component`` is ``None``. NaN where the quadratic form is negative
-      (possible only for the ``"out"`` Laplacian) or for attributes with missing values.
+      (possible only for the ``"out"`` and ``"repelling"`` Laplacians) or for attributes with
+      missing values.
 
    Example:
 
@@ -288,14 +316,16 @@ def pairwise_generalized_euclidean(net, component = 0, lpinv = None, sparse = No
       D = gsk.pairwise_generalized_euclidean(net, weight = "weight", output_device = "cpu")
       D = gsk.pairwise_generalized_euclidean(net, attributes = ["age", "income", "height"])
    """
-   net, weight = _walk_view(net, weight)
+   net, weight = _signed_view(net, weight, sign)
    if component is None:
       pick = lambda x, c: x[c] if isinstance(x, list) else x
-      return [pairwise_generalized_euclidean(net, c, pick(lpinv, c), sparse, weight, kind, q, alpha, output_device, output_dtype, attributes) for c in range(len(net.components))]
+      return [pairwise_generalized_euclidean(net, c, pick(lpinv, c), sparse, weight, kind, q, alpha, output_device, output_dtype, attributes, sign) for c in range(len(net.components))]
    attrs = _Attributes(_columns(net, net.components[component].node_attr, attributes), "rows")
    if lpinv is None:
-      lpinv = (laplacian_pinv if sparse is False else laplacian_solver)(net, component, weight, kind, q, alpha)
-   hermitian = not net.directed or kind != "out"
+      lpinv = (laplacian_pinv if sparse is False else laplacian_solver)(net, component, weight, kind, q, alpha, sign = sign)
+   psd = _psd(net, kind, sign)
+   kind = _kind(net, kind, sign is not None)
+   hermitian = not (net.directed and kind == "out")
    if callable(lpinv):
       if not hermitian and not hasattr(lpinv, "transpose"):
          raise ValueError("pairwise_generalized_euclidean: the \"out\" Laplacian needs a solver from laplacian_solver, which can also solve with the transpose")
@@ -305,17 +335,17 @@ def pairwise_generalized_euclidean(net, component = 0, lpinv = None, sparse = No
 
    def finish(G, d_rows, d_cols):   # D^2_ij = d_i + d_j - x_i^T (L^+ + L^+^T) x_j, with d_i = x_i^T L^+ x_i
       D2 = G.neg_().add_(d_rows[:, None] / 2).add_(d_cols[None, :] / 2)
-      if hermitian:
+      if psd:
          D2.clamp_(min = 0)
       return D2.sqrt_()
 
-   D = _pairwise(attrs, lambda B: apply(B).to(torch.complex128 if net.directed and kind == "magnetic" else torch.float64), finish, attrs.device if output_device is None else output_device, output_dtype)[0]
+   D = _pairwise(attrs, lambda B: apply(B).to(torch.complex128 if net.directed and kind in ("magnetic", "sign_magnetic") else torch.float64), finish, attrs.device if output_device is None else output_device, output_dtype)[0]
    D.fill_diagonal_(0)
    return D
 
 
 @_higher_order(hypergraph = True, simplicial = True)
-def network_correlation(net, a, b, component = 0, W = None, k = 1, lpinv = None, weight = None, kind = "chung", q = 0.25, alpha = 0.05):
+def network_correlation(net, a, b, component = 0, W = None, k = 1, lpinv = None, weight = None, kind = None, q = 0.25, alpha = 0.05, sign = None):
    """
    Network Pearson correlation (Coscia, 2021; Coscia and Devriendt, 2024,
    https://arxiv.org/abs/2402.09489):
@@ -354,10 +384,14 @@ def network_correlation(net, a, b, component = 0, W = None, k = 1, lpinv = None,
    :param k: Scale of the effective resistance in :math:`W = e^{-k \\Omega}`.
    :param lpinv: Cached dense pseudoinverse of the Laplacian, or ``None``.
    :param weight: Name of the edge attribute used as edge weight, or ``None`` for unit weights.
-   :param kind: Laplacian of directed networks: ``"chung"`` (the default), ``"magnetic"`` or
-      ``"out"``.
+   :param kind: Laplacian kind (see :func:`~graphoskop.laplacian`): ``"chung"`` (the default
+      without signs), ``"magnetic"`` (the default with signs), ``"sign_magnetic"`` or ``"out"`` for
+      directed networks; ``"opposing"`` (the default) or ``"repelling"`` for undirected signed ones.
+      ``None`` picks the default.
    :param q: Charge of the magnetic Laplacian.
    :param alpha: Teleportation probability of the Chung Laplacian.
+   :param sign: Edge attribute holding the sign of every edge, for the signed Laplacians of
+      :func:`~graphoskop.laplacian`, or ``None``. The ``"repelling"`` signed Laplacian is refused: its effective resistances can be negative.
    :return: Correlation, or list of correlations if ``component`` is ``None``. NaN for constant
       vectors or missing values.
 
@@ -373,20 +407,22 @@ def network_correlation(net, a, b, component = 0, W = None, k = 1, lpinv = None,
       W = torch.exp(-2 * gsk.effective_resistance(net))         # cached weights, k = 2
       r = gsk.network_correlation(net, "age", "height", W = W)
    """
-   net, weight = _walk_view(net, weight)
+   net, weight = _signed_view(net, weight, sign)
+   if sign is not None and _kind(net, kind, True) == "repelling":
+      raise ValueError("the effective resistances of the repelling Laplacian can be negative: use kind = \"opposing\"")
    if component is None:
       pick = lambda x, c: x[c] if isinstance(x, list) else x
-      return [network_correlation(net, pick(a, c), pick(b, c), c, pick(W, c), k, pick(lpinv, c), weight, kind, q, alpha) for c in range(len(net.components))]
+      return [network_correlation(net, pick(a, c), pick(b, c), c, pick(W, c), k, pick(lpinv, c), weight, kind, q, alpha, sign) for c in range(len(net.components))]
    x = torch.stack([_vector(net, component, a), _vector(net, component, b)], 1).double()
    x = x - x.mean(0)
    if W is None:
-      W = effective_resistance(net, component, lpinv, weight, kind, q, alpha).mul_(-k).exp_()
+      W = effective_resistance(net, component, lpinv, weight, kind, q, alpha, sign).mul_(-k).exp_()
    G = x.T @ (W @ x.to(W.dtype)).double()
    return float(G[0, 1] / (G[0, 0] * G[1, 1]).sqrt())
 
 
 @_higher_order(hypergraph = True, simplicial = True)
-def pairwise_network_correlation(net, component = 0, W = None, k = 1, lpinv = None, weight = None, kind = "chung", q = 0.25, alpha = 0.05, output_device = None, output_dtype = torch.float64, attributes = None):
+def pairwise_network_correlation(net, component = 0, W = None, k = 1, lpinv = None, weight = None, kind = None, q = 0.25, alpha = 0.05, output_device = None, output_dtype = torch.float64, attributes = None, sign = None):
    """
    Network Pearson correlations between all pairs of node attributes.
 
@@ -402,8 +438,10 @@ def pairwise_network_correlation(net, component = 0, W = None, k = 1, lpinv = No
    :param k: Scale of the effective resistance in :math:`W = e^{-k \\Omega}`.
    :param lpinv: Cached dense pseudoinverse of the Laplacian, or ``None``.
    :param weight: Name of the edge attribute used as edge weight, or ``None`` for unit weights.
-   :param kind: Laplacian of directed networks: ``"chung"`` (the default), ``"magnetic"`` or
-      ``"out"``.
+   :param kind: Laplacian kind (see :func:`~graphoskop.laplacian`): ``"chung"`` (the default
+      without signs), ``"magnetic"`` (the default with signs), ``"sign_magnetic"`` or ``"out"`` for
+      directed networks; ``"opposing"`` (the default) or ``"repelling"`` for undirected signed ones.
+      ``None`` picks the default.
    :param q: Charge of the magnetic Laplacian.
    :param alpha: Teleportation probability of the Chung Laplacian.
    :param output_device: Device of the result, ``None`` for the device of the component. With
@@ -415,6 +453,8 @@ def pairwise_network_correlation(net, component = 0, W = None, k = 1, lpinv = No
       itself stays in double precision.
    :param attributes: The numeric node attributes compared (names or positions in
       ``net.node_attributes``), or ``None`` for all of them.
+   :param sign: Edge attribute holding the sign of every edge, for the signed Laplacians of
+      :func:`~graphoskop.laplacian`, or ``None``. The ``"repelling"`` signed Laplacian is refused: its effective resistances can be negative.
    :return: ``k`` by ``k`` tensor, rows and columns ordered as ``net.node_attributes`` (or as
       ``attributes``), or
       a list of them if ``component`` is ``None``. NaN for constant attributes or missing values.
@@ -430,13 +470,15 @@ def pairwise_network_correlation(net, component = 0, W = None, k = 1, lpinv = No
       C = gsk.pairwise_network_correlation(net, weight = "weight", output_device = "cpu")
       C = gsk.pairwise_network_correlation(net, attributes = ["age", "income", "height"])
    """
-   net, weight = _walk_view(net, weight)
+   net, weight = _signed_view(net, weight, sign)
+   if sign is not None and _kind(net, kind, True) == "repelling":
+      raise ValueError("the effective resistances of the repelling Laplacian can be negative: use kind = \"opposing\"")
    if component is None:
       pick = lambda x, c: x[c] if isinstance(x, list) else x
-      return [pairwise_network_correlation(net, c, pick(W, c), k, pick(lpinv, c), weight, kind, q, alpha, output_device, output_dtype, attributes) for c in range(len(net.components))]
+      return [pairwise_network_correlation(net, c, pick(W, c), k, pick(lpinv, c), weight, kind, q, alpha, output_device, output_dtype, attributes, sign) for c in range(len(net.components))]
    attrs = _Attributes(_columns(net, net.components[component].node_attr, attributes), "columns")
    if W is None:
-      W = effective_resistance(net, component, lpinv, weight, kind, q, alpha).mul_(-k).exp_()
+      W = effective_resistance(net, component, lpinv, weight, kind, q, alpha, sign).mul_(-k).exp_()
    finish = lambda G, d_rows, d_cols: G.div_(d_rows.sqrt()[:, None]).div_(d_cols.sqrt()[None, :])
    C, d = _pairwise(attrs, lambda B: (W @ B.to(W.dtype)).double(), finish, attrs.device if output_device is None else output_device, output_dtype)
    C.diagonal()[(d.isfinite() & (d > 0)).to(C.device)] = 1
@@ -463,7 +505,7 @@ def _distribution(net, component, a, name):
 
 
 @_higher_order(hypergraph = True, simplicial = True)
-def network_variance(net, a, component = 0, R = None, lpinv = None, weight = None, kind = "chung", q = 0.25, alpha = 0.05):
+def network_variance(net, a, component = 0, R = None, lpinv = None, weight = None, kind = None, q = 0.25, alpha = 0.05, sign = None):
    """
    Network variance of a node vector interpreted as a probability distribution (Devriendt,
    Martin-Gutierrez and Lambiotte, 2022, https://arxiv.org/abs/2008.09155):
@@ -494,10 +536,14 @@ def network_variance(net, a, component = 0, R = None, lpinv = None, weight = Non
    :param R: Precomputed effective resistance matrix, or ``None``.
    :param lpinv: Cached dense pseudoinverse of the Laplacian, or ``None``.
    :param weight: Name of the edge attribute used as edge weight, or ``None`` for unit weights.
-   :param kind: Laplacian of directed networks: ``"chung"`` (the default), ``"magnetic"`` or
-      ``"out"``.
+   :param kind: Laplacian kind (see :func:`~graphoskop.laplacian`): ``"chung"`` (the default
+      without signs), ``"magnetic"`` (the default with signs), ``"sign_magnetic"`` or ``"out"`` for
+      directed networks; ``"opposing"`` (the default) or ``"repelling"`` for undirected signed ones.
+      ``None`` picks the default.
    :param q: Charge of the magnetic Laplacian.
    :param alpha: Teleportation probability of the Chung Laplacian.
+   :param sign: Edge attribute holding the sign of every edge, for the signed Laplacians of
+      :func:`~graphoskop.laplacian`, or ``None``. The ``"repelling"`` signed Laplacian is refused: its effective resistances can be negative.
    :return: Variance, or list of variances if ``component`` is ``None``. NaN for missing values.
 
    Example:
@@ -511,18 +557,20 @@ def network_variance(net, a, component = 0, R = None, lpinv = None, weight = Non
       R = gsk.effective_resistance(net)
       v = gsk.network_variance(net, "income", R = R)       # cached resistances
    """
-   net, weight = _walk_view(net, weight)
+   net, weight = _signed_view(net, weight, sign)
+   if sign is not None and _kind(net, kind, True) == "repelling":
+      raise ValueError("the effective resistances of the repelling Laplacian can be negative: use kind = \"opposing\"")
    if component is None:
       pick = lambda x, c: x[c] if isinstance(x, list) else x
-      return [network_variance(net, pick(a, c), c, pick(R, c), pick(lpinv, c), weight, kind, q, alpha) for c in range(len(net.components))]
+      return [network_variance(net, pick(a, c), c, pick(R, c), pick(lpinv, c), weight, kind, q, alpha, sign) for c in range(len(net.components))]
    p = _distribution(net, component, a, "network_variance")
    if R is None:
-      R = effective_resistance(net, component, lpinv, weight, kind, q, alpha)
+      R = effective_resistance(net, component, lpinv, weight, kind, q, alpha, sign)
    return float(p @ (R @ p.to(R.dtype)).double() / 2)
 
 
 @_higher_order(hypergraph = True, simplicial = True)
-def network_entropy(net, a, component = 0, W = None, k = 1, lpinv = None, weight = None, kind = "chung", q = 0.25, alpha = 0.05):
+def network_entropy(net, a, component = 0, W = None, k = 1, lpinv = None, weight = None, kind = None, q = 0.25, alpha = 0.05, sign = None):
    """
    Network entropy of a node vector interpreted as a probability distribution:
 
@@ -556,10 +604,14 @@ def network_entropy(net, a, component = 0, W = None, k = 1, lpinv = None, weight
    :param k: Scale of the effective resistance in :math:`W = e^{-k \\Omega}`.
    :param lpinv: Cached dense pseudoinverse of the Laplacian, or ``None``.
    :param weight: Name of the edge attribute used as edge weight, or ``None`` for unit weights.
-   :param kind: Laplacian of directed networks: ``"chung"`` (the default), ``"magnetic"`` or
-      ``"out"``.
+   :param kind: Laplacian kind (see :func:`~graphoskop.laplacian`): ``"chung"`` (the default
+      without signs), ``"magnetic"`` (the default with signs), ``"sign_magnetic"`` or ``"out"`` for
+      directed networks; ``"opposing"`` (the default) or ``"repelling"`` for undirected signed ones.
+      ``None`` picks the default.
    :param q: Charge of the magnetic Laplacian.
    :param alpha: Teleportation probability of the Chung Laplacian.
+   :param sign: Edge attribute holding the sign of every edge, for the signed Laplacians of
+      :func:`~graphoskop.laplacian`, or ``None``. The ``"repelling"`` signed Laplacian is refused: its effective resistances can be negative.
    :return: Entropy (in nats), or list of entropies if ``component`` is ``None``. NaN for missing
       values.
 
@@ -572,13 +624,15 @@ def network_entropy(net, a, component = 0, W = None, k = 1, lpinv = None, weight
       net = gsk.load_network("edges.tsv", "nodes.tsv")
       h = gsk.network_entropy(net, "population")
    """
-   net, weight = _walk_view(net, weight)
+   net, weight = _signed_view(net, weight, sign)
+   if sign is not None and _kind(net, kind, True) == "repelling":
+      raise ValueError("the effective resistances of the repelling Laplacian can be negative: use kind = \"opposing\"")
    if component is None:
       pick = lambda x, c: x[c] if isinstance(x, list) else x
-      return [network_entropy(net, pick(a, c), c, pick(W, c), k, pick(lpinv, c), weight, kind, q, alpha) for c in range(len(net.components))]
+      return [network_entropy(net, pick(a, c), c, pick(W, c), k, pick(lpinv, c), weight, kind, q, alpha, sign) for c in range(len(net.components))]
    p = _distribution(net, component, a, "network_entropy")
    if W is None:
-      W = effective_resistance(net, component, lpinv, weight, kind, q, alpha).mul_(-k).exp_()
+      W = effective_resistance(net, component, lpinv, weight, kind, q, alpha, sign).mul_(-k).exp_()
    s = (W @ p.to(W.dtype)).double()
    m = p != 0
    return float(-(p[m] * s[m].log()).sum()) + 0.0   # + 0.0 turns -0.0 into 0.0

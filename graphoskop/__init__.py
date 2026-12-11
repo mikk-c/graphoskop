@@ -31,8 +31,8 @@ Networks are read from and written to the files of other programs, and converted
 NetworkX, igraph and graph-tool (see :doc:`formats`). They are turned into other networks:
 undirected, without self loops or parallel edges, restricted to a component, a set of nodes or an
 ego network, with nodes and edges added or removed, with the nodes in a given order (e.g. that of
-another network), collapsed into groups, combined with another network, or made into line graphs
-and complements (see :doc:`transformations`).
+another network), collapsed into groups, combined with another network (union, sum, difference,
+intersection), or made into line graphs and complements (see :doc:`transformations`).
 
 Multilayer networks are loaded with ``multilayer = True`` from an edge list with a ``layer``
 column; nodes are then copies ``(entity, layer)`` (see :doc:`multilayer`). Signed networks carry
@@ -40,8 +40,9 @@ a +1 / -1 sign on their edges, built from a positive and a negative layer or by 
 weight (see :doc:`signed`). Hypergraphs and simplicial complexes, interactions among any number of
 nodes, are loaded with :func:`load_hypergraph` and :func:`load_simplicial_complex` and stored as
 incidence graphs; functions say whether they support them (see :doc:`higher_order`). Laplacians of
-all these networks, their pseudoinverses and Laplacian solvers run on the device of the network
-(see :doc:`laplacians`).
+all these networks (signed ones included: opposing, repelling, magnetic signed and sign-magnetic),
+their pseudoinverses and Laplacian solvers run on the device of the network (see
+:doc:`laplacians`).
 
 Simple properties of networks are degrees and their distributions (with power law fits),
 reciprocity and connected components, random walks (stationary distributions, hitting times,
@@ -57,7 +58,8 @@ Synthetic networks come from generators, which can also randomize an existing ne
 its nodes and their attributes, or, with neural generators such as GraphRNN, learn to produce
 networks like observed ones (see :doc:`generators`). A statistic of a network is tested against
 such null models, edge swaps, or exponential random graph models, with node attributes and dyadic
-covariates, written and fitted as in R's ``ergm`` package (see :doc:`ergm`).
+covariates, of ties or of counts on the edges, written and fitted as in R's ``ergm`` and
+``ergm.count`` packages (see :doc:`ergm`).
 
 Epidemics spread on networks with compartmental models (SI, SIS, SIR), by simple or complex
 contagion, simulated in parallel runs (see :doc:`epidemics`). The robustness of a network to node
@@ -106,8 +108,9 @@ one call that prepares the features, splits the nodes, trains and scores; graph 
 and VGAE) learn node vectors from the attributes and the edges without a target (see :doc:`gnn`).
 
 Vectors defined on the nodes are compared by the generalized Euclidean distance and other
-distances that account for the network, their variance, correlation and entropy are measured on
-it, and they are expanded on the graph Fourier basis (see :doc:`node_vector_analysis`).
+distances that account for the network (also signed, through the signed Laplacians), their
+variance, correlation and entropy are measured on it, and they are expanded on the graph Fourier
+basis (see :doc:`node_vector_analysis`).
 
 Layouts place the nodes in the plane or in space to draw the network, storing the positions as node
 attributes ``pos_x``, ``pos_y`` (and ``pos_z``); the circular and grid layouts make sectors and
@@ -130,7 +133,7 @@ from .network import BIPARTITE, LAYER, Network, Hyperedge, Simplex, load_network
 from .formats import FORMATS, VISUAL_ATTRIBUTES, read_network, write_network, from_networkx, from_igraph, from_graph_tool, to_networkx, to_igraph, to_graph_tool
 from .higher_order import load_hypergraph, load_simplicial_complex, incidence_network, clique_expansion, generalized_degree, incidence_number, is_uniform, is_pure, is_pseudomanifold, hypergraph_walk_network, boundary_matrix, hodge_laplacian, simplicial_random_walk, betti_numbers, euler_characteristic, hodge_decomposition, simplicial_fourier_basis, simplicial_fourier_transform, inverse_simplicial_fourier_transform, set_hypergraph_route
 from .multilayer import layer_network, aggregate_network
-from .transformations import to_undirected, remove_isolates, largest_component, remove_self_loops, remove_parallel_edges, subgraph, ego_network, to_strongly_connected, add_nodes, add_edges, remove_nodes, remove_edges, flip_edge_direction, reorder_nodes, network_union, network_difference, network_intersection, quotient_network, network_condensation, clique_promotion, line_graph, complement
+from .transformations import to_undirected, remove_isolates, largest_component, remove_self_loops, remove_parallel_edges, subgraph, ego_network, to_strongly_connected, add_nodes, add_edges, remove_nodes, remove_edges, flip_edge_direction, reorder_nodes, network_union, network_sum, network_difference, network_intersection, quotient_network, network_condensation, clique_promotion, line_graph, complement
 from .signed import SIGN, signed_network, signed_adjacency, structural_balance, signed_triangle_counts, signed_clustering, SIGNED_CLUSTERING
 from .utils import laplacian, laplacian_pinv, laplacian_solver, stationary_distribution, effective_resistance, hitting_time, fundamental_matrix
 from .shortest_paths import shortest_path, shortest_path_length, single_source_shortest_paths, single_source_shortest_path_lengths, all_pairs_shortest_paths, all_pairs_shortest_path_lengths, shortest_path_length_distribution, diameter
@@ -182,7 +185,7 @@ __all__ = ["BIPARTITE", "LAYER", "Network", "Hyperedge", "Simplex", "load_networ
            "to_undirected", "remove_isolates", "largest_component", "remove_self_loops",
            "remove_parallel_edges", "subgraph", "ego_network", "to_strongly_connected", "add_nodes",
            "add_edges", "remove_nodes", "remove_edges", "flip_edge_direction", "reorder_nodes",
-           "network_union", "network_difference", "network_intersection", "quotient_network", "network_condensation",
+           "network_union", "network_sum", "network_difference", "network_intersection", "quotient_network", "network_condensation",
            "clique_promotion", "line_graph", "complement", "SIGN", "signed_network", "signed_adjacency", "structural_balance",
            "signed_triangle_counts", "signed_clustering", "SIGNED_CLUSTERING", "laplacian", "laplacian_pinv", "laplacian_solver",
            "stationary_distribution", "effective_resistance", "hitting_time", "fundamental_matrix",
